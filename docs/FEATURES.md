@@ -1,4 +1,4 @@
-# Feature Documentation — LinkedIn Report Automation v1.2.0
+# Feature Documentation: LinkedIn Report Automation v1.2.0
 
 This document lists all 90+ features implemented in v1.2.0, organized by category.
 
@@ -61,7 +61,7 @@ This document lists all 90+ features implemented in v1.2.0, organized by categor
 | # | Feature | Status | Description |
 |---|---|---|---|
 | 33 | Campaign details API | Done | adCampaigns endpoint integration |
-| 34 | Performance metrics API | Done | adAnalyticsV2 with 90+ metrics across 5 API batches |
+| 34 | Performance metrics API | Done | adAnalytics with 90+ metrics across 5 API batches |
 | 35 | Creative details API | Done | Creative URNs and share image resolution |
 | 36 | Demographic breakdowns | Done | Job titles, seniorities, industries, companies, locations, functions, company size |
 | 37 | Industry Taxonomy v2 | Done | 434 industries including extended IDs |
@@ -130,7 +130,7 @@ This document lists all 90+ features implemented in v1.2.0, organized by categor
 | 80 | Workflow updater script | Done | Sync workflow.json with latest code |
 | 81 | CTR benchmarks by type | Done | Per-campaign-type CTR thresholds |
 | 82 | VERSION file | Done | Semantic versioning for releases |
-| 83 | Feature documentation | Done | This file — docs/FEATURES.md |
+| 83 | Feature documentation | Done | This file, docs/FEATURES.md |
 | 84 | Setup wizard | Done | Guided interactive setup (python -m src.setup_wizard) |
 | 85 | 2026 industry benchmarks | Done | Performance benchmarks by format and industry |
 

@@ -2,10 +2,50 @@
 
 ## Table of Contents
 
+- [Dashboard on your own computer](#dashboard-on-your-own-computer)
+- [Public read-only demo](#public-read-only-demo)
 - [Manual Deployment](#manual-deployment)
 - [Docker Deployment](#docker-deployment)
 - [HTTPS Setup with Nginx](#https-setup-with-nginx)
 - [Environment Variables Reference](#environment-variables-reference)
+
+---
+
+## Dashboard on your own computer
+
+```bash
+pip install -r requirements.txt
+python app.py
+```
+
+Open http://localhost:5000. The app listens on your own computer only (127.0.0.1) and starts with a sample report on made-up data.
+
+| Variable | Default | What it does |
+|----------|---------|--------------|
+| `FLASK_PORT` | `5000` | Port for the dashboard |
+| `FLASK_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` opens the app to your network |
+| `FLASK_DEBUG` | `false` | `true` turns on the Flask debugger. It only works when the app listens on 127.0.0.1 |
+| `DEMO_MODE` | `false` | `true` makes the app read-only |
+
+The app has no login. Anyone who can reach it can read the reports and change the settings, so do not open it to a network you do not trust.
+
+## Public read-only demo
+
+`render.yaml` deploys the dashboard on Render's free plan with `DEMO_MODE=true` and no secrets.
+
+In demo mode:
+
+- Every change is refused: settings, uploads, deletes, schedules, alerts, email, Slack and LinkedIn calls.
+- The sample report and its PowerPoint deck are made at start-up from `samples/demo_report.json`.
+- The Flask debugger is always off, whatever `FLASK_DEBUG` says.
+
+Demo mode is on by default whenever the `RENDER` environment variable is present. Keep it on for any address other people can reach.
+
+To check a deployment the same way the tests do:
+
+```bash
+python scripts/smoke_check.py
+```
 
 ---
 
@@ -70,9 +110,18 @@
 
 ## Docker Deployment
 
+The repository ships a `Dockerfile` and a `docker-compose.yml` that run the dashboard (port 5000) and n8n (port 5678) together:
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+The image listens on `0.0.0.0`, so the Flask debugger stays off inside it. The notes below describe a smaller image that only runs the command-line report generator. Use them if you do not want the dashboard or n8n.
+
 ### Dockerfile
 
-Create a `Dockerfile` in the project root:
+A minimal `Dockerfile` for the command-line generator only:
 
 ```dockerfile
 FROM python:3.11-slim
@@ -116,7 +165,7 @@ docker run --rm \
 
 ### Docker Compose
 
-Create `docker-compose.yml`:
+A minimal `docker-compose.yml` for the command-line generator only:
 
 ```yaml
 version: '3.8'
@@ -140,7 +189,7 @@ docker-compose run report
 
 ## HTTPS Setup with Nginx
 
-If you expose the report generator as a web service (e.g., via n8n webhook), set up HTTPS with nginx.
+If you put the report generator on a server other people reach (e.g., via n8n webhook), set up HTTPS with nginx.
 
 ### Prerequisites
 

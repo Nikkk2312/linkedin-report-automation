@@ -14,7 +14,8 @@
    pip install -r requirements.txt
    ```
 
-3. Copy `.env.example` to `.env` and fill in your LinkedIn API credentials.
+3. (Optional) Copy `.env.example` to `.env` and fill in your LinkedIn API credentials.
+   The sample data, the CSV import and the tests need no credentials.
 
 4. (Optional) Install LibreOffice for PDF export support.
 
@@ -42,6 +43,13 @@
 
 ## Running Reports
 
+### With the sample data (no LinkedIn account)
+```bash
+python app.py            # dashboard on http://localhost:5000 with a sample report
+python run.py --demo     # sample deck from the command line
+python run.py --input samples/sample_campaigns.csv
+```
+
 ### Via n8n (web UI)
 ```bash
 bash start-n8n.sh
@@ -67,6 +75,13 @@ docker compose up --build
 python -m unittest discover tests/
 ```
 
+### Smoke check
+Starts the app in demo mode on a spare port, opens the sample report on every
+analysis page, downloads the deck and stops the app.
+```bash
+python scripts/smoke_check.py
+```
+
 ### Syntax check
 ```bash
 python -m py_compile run.py
@@ -85,7 +100,7 @@ python -c "from src.setup_wizard import main; print('OK')"
 
 ### Generate from existing JSON
 ```bash
-python -m src.report_generator output/test_data.json output/test_output.pptx
+python -m src.report_generator samples/demo_report.json output/test_output.pptx
 ```
 
 ## Module Structure
@@ -95,11 +110,13 @@ The project is organized into the following modules under `src/`:
 | Module | Purpose |
 |---|---|
 | `config.py` | Colors, fonts, themes, branding, and feature flag constants |
+| `metrics.py` | Cleans report data and works out every rate (CTR, CPC, CPM and so on) in one place |
+| `csv_import.py` | Builds a report from a CSV or JSON file |
 | `formatters.py` | Number, date, currency, and percentage formatting utilities |
 | `linkedin_client.py` | LinkedIn Marketing API client with rate limiting and retries |
 | `pdf_exporter.py` | PDF export via LibreOffice subprocess |
 | `pptx_helpers.py` | Low-level PPTX cell, shape, and layout helpers |
-| `report_generator.py` | Main report generator — all 40-60+ slide types |
+| `report_generator.py` | Main report generator: all 40-60+ slide types |
 | `ollama_insights.py` | AI insights via Ollama/Claude/OpenAI with fallback chain |
 | `setup_wizard.py` | Guided interactive setup wizard |
 | `sheets_uploader.py` | Google Sheets demographic data upload |
@@ -183,7 +200,7 @@ To add a new automation module (e.g., a new delivery channel or data source):
 
 ## Code Style
 
-- Python 3.11+
+- Python 3.9 or newer (CI runs 3.9 and 3.12)
 - No docstrings required for private functions (prefixed with `_`)
 - Public functions should have a brief docstring
 - Use type hints where it improves clarity

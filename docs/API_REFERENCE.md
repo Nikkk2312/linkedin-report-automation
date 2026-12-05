@@ -57,7 +57,7 @@ data = client.fetch_all_campaign_data(campaign_ids)
 
 Generates professional PPTX reports from campaign data JSON.
 
-#### `generate_report(input_json_path, output_pptx_path, logo_path='assets/logo.png', csv_dir=None)`
+#### `generate_report(input_json_path, output_pptx_path, logo_path='assets/logo.png', csv_dir=None, include_ai=None, export_pdf_too=None)`
 
 Generate the full PPTX report from JSON input.
 
@@ -67,13 +67,53 @@ Generate the full PPTX report from JSON input.
 | `output_pptx_path` | `str` | Path where the PPTX file will be saved. |
 | `logo_path` | `str` | Path to logo image file (optional). |
 | `csv_dir` | `str` | Directory for CSV demographic exports (optional). |
+| `include_ai` | `bool` | `False` leaves the AI slide out. `None` follows the `AI_INSIGHTS_ENABLED` setting. |
+| `export_pdf_too` | `bool` | `True` also writes a PDF (needs LibreOffice). `None` follows the `PDF_EXPORT` setting. |
 
 **Usage Example:**
 
 ```python
 from src.report_generator import generate_report
 
-generate_report('output/data.json', 'output/report.pptx', logo_path='assets/logo.png')
+generate_report('samples/demo_report.json', 'output/report.pptx', logo_path='assets/logo.png')
+```
+
+---
+
+### `src/metrics.py`
+
+The one place that cleans report data and works out every rate. The dashboard,
+the exports and the deck all read campaigns through it, so they show the same numbers.
+
+| Function | Description |
+|----------|-------------|
+| `normalize_campaign(campaign, index=0)` | Returns a clean copy of one campaign. Counts become numbers, and CTR, CPC, CPM, engagement rate and the cost ratios are worked out again from the raw counts. A ratio that cannot be worked out (for example CPC with no clicks) is `None`. |
+| `normalize_report(data)` | Cleans a whole report dict (`campaigns`, `report_date`, `account_name`). |
+| `aggregate(campaigns)` | Totals across campaigns, with overall CTR, CPC, CPM, engagement rate and cost per lead. |
+| `display_copy(campaign)` | Copy for templates: `None` ratios become 0 and a `<ratio>_available` flag says whether the value is real. |
+| `merge_demographics(campaigns, pivot)` | Adds up one audience breakdown (for example `MEMBER_INDUSTRY`) across campaigns, biggest first. |
+| `regroup_trends(campaigns, granularity='monthly')` | Regroups each campaign's monthly trend rows: `monthly`, `quarterly` or `all_time`. |
+| `count_metrics()` | Number of metric fields the module carries. |
+
+### `src/csv_import.py`
+
+Builds a report with no LinkedIn account.
+
+| Function | Description |
+|----------|-------------|
+| `report_from_csv(raw, account_name='', report_date=None)` | Report dict from CSV text or bytes. Needs the columns `campaign`, `impressions` and `clicks`. Raises `ValueError` with a plain message when the file cannot be used. |
+| `report_from_json(raw)` | Report dict from a JSON file in the app's own format. |
+| `report_from_upload(filename, raw, account_name='')` | Picks CSV or JSON by file name. |
+
+**Usage Example:**
+
+```python
+from src.csv_import import report_from_upload
+from src.metrics import aggregate
+
+with open('samples/sample_campaigns.csv', 'rb') as f:
+    report = report_from_upload('sample_campaigns.csv', f.read())
+print(aggregate(report['campaigns'])['overall_ctr'])
 ```
 
 ---
@@ -255,6 +295,8 @@ The LinkedIn API client now fetches 90+ metrics across 5 API batches. Key new fi
 CLI entry point. See `python run.py --help` for all options.
 
 ```
+python run.py --demo
+python run.py --input samples/sample_campaigns.csv
 python run.py --token YOUR_TOKEN --account-id 12345 --campaigns 123,456,789
 python run.py --env .env --campaigns all
 python run.py --env .env --campaigns active --output output/my_report.pptx --pdf

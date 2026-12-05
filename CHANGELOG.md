@@ -4,6 +4,37 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-12-06
+
+### Added
+- Sample report on made-up data, loaded on first start, so the dashboard and the PowerPoint deck work with no LinkedIn account
+- Import Data page: build a report from a CSV file (one row per campaign, or per campaign per month) or a JSON file
+- `python run.py --demo` and `python run.py --input FILE` for a deck without calling LinkedIn
+- Read-only demo mode (`DEMO_MODE=true`, on by default on a hosted demo)
+- Rule-based findings on the insights page when no AI model is set up, with a plain "AI insights are off" message
+- Saved schedules, alerts, notes, comments and favourites now survive a restart (`data/dashboard_state.json`)
+- Schedules run while the app is running, and alerts are checked each time a report is made
+- Tests for the dashboard, the sample data, the CSV import and the no-credentials paths
+- `python scripts/smoke_check.py`: starts the app in demo mode, opens the sample report and downloads the deck
+- CI now runs on Linux, Windows and macOS, builds a deck from the sample and from the CSV, and runs the smoke check
+
+### Fixed
+- The sample report page and the budget page returned a server error on the bundled sample
+- The Flask debugger was on by default and the app listened on every network address. The debugger is now off unless `FLASK_DEBUG=true` is set on a local run, and is never on in demo mode, on a hosted server or when the app listens on a network address
+- Report and file names in addresses are checked, so files outside the output folder cannot be read
+- Rates and costs (CTR, CPC, CPM, engagement rate, cost per lead) are worked out again from the raw counts in one place, so the dashboard, the CSV export and the deck agree
+- Cost per lead uses only the spend of campaigns that brought leads
+- Pages no longer fail on empty data, zero impressions, missing fields or a single campaign
+- The Generate page now honours the date range, the trend grouping and the AI switch
+- Token refresh, email sending and PDF export report what really happened instead of always saying it worked
+- Settings saves no longer drop unknown lines from `.env` and accept only known keys
+- LinkedIn API calls use a current version header and the versioned analytics endpoint
+- A CSV with video views but no completion counts no longer shows a 0.0% completion rate
+- The funnel page showed its steps in the wrong order and could report more than 100% conversion
+- The pacing charts were drawn in black, long numbers spilled out of their cards, and the report page was wider than the window
+- The "needs attention" list could repeat a campaign from the "top performers" list
+- Names that contain script tags are cleaned before they reach a page
+
 ## [2.0.0] - 2026-05-28
 
 ### Added - Web Dashboard
