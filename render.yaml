@@ -1,7 +1,8 @@
-# One-click permanent hosting on Render (free tier).
-# The dashboard auto-seeds a bundled sample report, so it works with NO secrets.
-# To generate reports from your own LinkedIn data, add LINKEDIN_ACCESS_TOKEN and
-# LINKEDIN_ACCOUNT_ID in the Render dashboard (Environment) after deploy.
+# One-click hosting on Render (free tier).
+# The app starts as a read-only demo on bundled, made-up sample data. It needs no secrets.
+# DEMO_MODE=true blocks every change, upload, email and LinkedIn call.
+# This app has no login, so keep DEMO_MODE=true on any public address.
+# To work with your own LinkedIn data, run the app on your own computer (see the README).
 services:
   - type: web
     name: linkedin-report-automation
@@ -12,3 +13,7 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.11"
+      - key: DEMO_MODE
+        value: "true"
+      - key: FLASK_DEBUG
+        value: "false"

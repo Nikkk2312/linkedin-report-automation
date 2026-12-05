@@ -28,6 +28,7 @@ COPY src/ src/
 COPY scripts/ scripts/
 COPY templates/ templates/
 COPY assets/ assets/
+COPY samples/ samples/
 COPY docs/ docs/
 COPY app.py .
 COPY run.py .
