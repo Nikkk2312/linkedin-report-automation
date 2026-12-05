@@ -2,6 +2,10 @@
 Setup wizard for LinkedIn Report Automation.
 Run: python -m src.setup_wizard
 Serves a web form at http://localhost:8899 for initial configuration.
+
+The form shows and saves tokens and passwords, so the wizard listens on this
+computer only, answers only under its own address, and takes changes only from
+its own page.
 """
 
 import http.server
@@ -10,16 +14,47 @@ import os
 import sys
 import urllib.parse
 import webbrowser
+from html import escape
 from pathlib import Path
 
+# 127.0.0.1 means this computer only. Other computers on the network cannot open the form.
+HOST = '127.0.0.1'
 PORT = 8899
 ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env')
+
+# The settings this wizard writes, in the order they are written.
+ENV_SECTIONS = (
+    ("# LinkedIn API Credentials", (
+        ('LINKEDIN_ACCESS_TOKEN', ''), ('LINKEDIN_ACCOUNT_ID', ''), ('LINKEDIN_CLIENT_ID', ''),
+        ('LINKEDIN_CLIENT_SECRET', ''), ('LINKEDIN_REFRESH_TOKEN', ''))),
+    ("# n8n Configuration", (
+        ('N8N_ENCRYPTION_KEY', ''), ('N8N_PORT', '5678'), ('N8N_OWNER_EMAIL', ''),
+        ('N8N_OWNER_PASSWORD', ''))),
+    ("# AI Insights (Ollama - free, local)", (
+        ('AI_PROVIDER', 'ollama'), ('AI_INSIGHTS_ENABLED', 'true'), ('OLLAMA_ENABLED', 'true'),
+        ('OLLAMA_MODEL', 'llama3.1'), ('OLLAMA_BASE_URL', 'http://localhost:11434'),
+        ('ANTHROPIC_API_KEY', ''), ('OPENAI_API_KEY', ''))),
+    ("# Email Delivery", (
+        ('EMAIL_SMTP_HOST', 'smtp.gmail.com'), ('EMAIL_SMTP_PORT', '587'), ('EMAIL_SENDER', ''),
+        ('EMAIL_PASSWORD', ''))),
+    ("# Slack", (('SLACK_WEBHOOK_URL', ''),)),
+    ("# Branding", (
+        ('BRAND_NAME', 'LinkedIn Report Automation'), ('COMPANY_NAME', ''), ('THEME', 'linkedin'))),
+    ("# Webhook Security", (('WEBHOOK_API_KEY', ''),)),
+)
+WIZARD_KEYS = frozenset(key for _, pairs in ENV_SECTIONS for key, _ in pairs)
+
+
+def _one_line(value):
+    """A setting value as one line, so a value can never add a line of its own to the file."""
+    return ' '.join(str(value).replace('\r', '\n').split('\n')).strip()
+
 
 def _load_env():
     """Load current .env values."""
     values = {}
     if os.path.isfile(ENV_PATH):
-        with open(ENV_PATH, 'r') as f:
+        with open(ENV_PATH, 'r', encoding='utf-8', errors='replace') as f:
             for line in f:
                 line = line.strip()
                 if '=' in line and not line.startswith('#'):
@@ -27,64 +62,54 @@ def _load_env():
                     values[key.strip()] = val.strip()
     return values
 
-def _save_env(values):
-    """Save values to .env file."""
-    lines = []
-    lines.append("# LinkedIn API Credentials")
-    lines.append(f"LINKEDIN_ACCESS_TOKEN={values.get('LINKEDIN_ACCESS_TOKEN', '')}")
-    lines.append(f"LINKEDIN_ACCOUNT_ID={values.get('LINKEDIN_ACCOUNT_ID', '')}")
-    lines.append(f"LINKEDIN_CLIENT_ID={values.get('LINKEDIN_CLIENT_ID', '')}")
-    lines.append(f"LINKEDIN_CLIENT_SECRET={values.get('LINKEDIN_CLIENT_SECRET', '')}")
-    lines.append(f"LINKEDIN_REFRESH_TOKEN={values.get('LINKEDIN_REFRESH_TOKEN', '')}")
-    lines.append("")
-    lines.append("# n8n Configuration")
-    lines.append(f"N8N_ENCRYPTION_KEY={values.get('N8N_ENCRYPTION_KEY', '')}")
-    lines.append(f"N8N_PORT={values.get('N8N_PORT', '5678')}")
-    lines.append(f"N8N_OWNER_EMAIL={values.get('N8N_OWNER_EMAIL', '')}")
-    lines.append(f"N8N_OWNER_PASSWORD={values.get('N8N_OWNER_PASSWORD', '')}")
-    lines.append("")
-    lines.append("# AI Insights (Ollama - free, local)")
-    lines.append(f"OLLAMA_ENABLED={values.get('OLLAMA_ENABLED', 'true')}")
-    lines.append(f"OLLAMA_MODEL={values.get('OLLAMA_MODEL', 'llama3.1')}")
-    lines.append(f"OLLAMA_BASE_URL={values.get('OLLAMA_BASE_URL', 'http://localhost:11434')}")
-    lines.append(f"ANTHROPIC_API_KEY={values.get('ANTHROPIC_API_KEY', '')}")
-    lines.append(f"OPENAI_API_KEY={values.get('OPENAI_API_KEY', '')}")
-    lines.append("")
-    lines.append("# Email Delivery")
-    lines.append(f"EMAIL_SMTP_HOST={values.get('EMAIL_SMTP_HOST', 'smtp.gmail.com')}")
-    lines.append(f"EMAIL_SMTP_PORT={values.get('EMAIL_SMTP_PORT', '587')}")
-    lines.append(f"EMAIL_SENDER={values.get('EMAIL_SENDER', '')}")
-    lines.append(f"EMAIL_PASSWORD={values.get('EMAIL_PASSWORD', '')}")
-    lines.append("")
-    lines.append("# Slack")
-    lines.append(f"SLACK_WEBHOOK_URL={values.get('SLACK_WEBHOOK_URL', '')}")
-    lines.append("")
-    lines.append("# Branding")
-    lines.append(f"BRAND_NAME={values.get('BRAND_NAME', 'LinkedIn Report Automation')}")
-    lines.append(f"COMPANY_NAME={values.get('COMPANY_NAME', '')}")
-    lines.append(f"THEME={values.get('THEME', 'linkedin')}")
-    lines.append("")
-    lines.append("# Webhook Security")
-    lines.append(f"WEBHOOK_API_KEY={values.get('WEBHOOK_API_KEY', '')}")
 
-    with open(ENV_PATH, 'w') as f:
+def _save_env(values):
+    """Save values to the .env file.
+
+    The wizard's own settings are written in sections. Every other setting
+    already in the file (for example REPORT_RECIPIENTS or ALLOWED_HOSTS) is
+    kept at the end, so running the wizard never throws settings away.
+    """
+    lines = []
+    for heading, pairs in ENV_SECTIONS:
+        if lines:
+            lines.append("")
+        lines.append(heading)
+        for key, default in pairs:
+            lines.append(f"{key}={_one_line(values.get(key, default))}")
+    others = [key for key in values if key not in WIZARD_KEYS]
+    if others:
+        lines.append("")
+        lines.append("# Other settings")
+        for key in others:
+            lines.append(f"{_one_line(key)}={_one_line(values[key])}")
+
+    with open(ENV_PATH, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
+
 
 def _test_linkedin(token, account_id):
     """Test LinkedIn API connection."""
     import requests
+    from .linkedin_client import api_version
+    token = _one_line(token)
+    account_id = _one_line(account_id)
+    if not token:
+        return False, "Enter an access token first"
+    if not account_id.isdigit():
+        return False, "The ad account ID is a number, for example 123456789"
     try:
         resp = requests.get(
             f'https://api.linkedin.com/rest/adAccounts/{account_id}/adCampaigns?q=search&count=1',
             headers={
                 'Authorization': f'Bearer {token}',
-                'LinkedIn-Version': '202503',
+                # LinkedIn switches each monthly version off after about a year, so never a fixed one.
+                'LinkedIn-Version': api_version(),
                 'X-Restli-Protocol-Version': '2.0.0'
             },
             timeout=10
         )
         if resp.status_code == 200:
-            total = len(resp.json().get('elements', []))
             return True, f"Connected! Found campaigns in account {account_id}"
         elif resp.status_code == 401:
             return False, "Invalid or expired access token"
@@ -93,15 +118,22 @@ def _test_linkedin(token, account_id):
     except Exception as e:
         return False, str(e)
 
+
+def _ollama_url():
+    """Where Ollama runs: the saved setting, then the environment, then the usual local address."""
+    return (_load_env().get('OLLAMA_BASE_URL') or os.environ.get('OLLAMA_BASE_URL')
+            or 'http://localhost:11434').rstrip('/')
+
+
 def _test_ollama():
     """Test Ollama connection."""
     import requests
     try:
-        resp = requests.get('http://localhost:11434/api/tags', timeout=5)
+        resp = requests.get(f'{_ollama_url()}/api/tags', timeout=5)
         if resp.status_code == 200:
             models = [m.get('name', '') for m in resp.json().get('models', [])]
             return True, f"Connected! Models: {', '.join(models[:5])}"
-    except:
+    except Exception:
         pass
     return False, "Ollama not running. Install from https://ollama.ai and run: ollama pull llama3.1"
 
@@ -191,10 +223,10 @@ WIZARD_HTML = """<!DOCTYPE html>
         <p class="desc">Free AI insights via <a href="https://ollama.ai" target="_blank">Ollama</a> (local), or use Claude/OpenAI API</p>
         <label>AI Provider</label>
         <select name="AI_PROVIDER" onchange="toggleAI(this.value)">
-          <option value="ollama">Ollama (Free, Local, Private)</option>
-          <option value="anthropic">Claude API (Paid, Best Quality)</option>
-          <option value="openai">OpenAI API (Paid)</option>
-          <option value="none">Disable AI Insights</option>
+          <option value="ollama" {ai_ollama}>Ollama (Free, Local, Private)</option>
+          <option value="anthropic" {ai_anthropic}>Claude API (Paid, Best Quality)</option>
+          <option value="openai" {ai_openai}>OpenAI API (Paid)</option>
+          <option value="none" {ai_none}>Disable AI Insights</option>
         </select>
         <div id="ollamaFields">
           <label>Ollama Model</label>
@@ -262,7 +294,12 @@ async function testLinkedIn() {
   const token = document.querySelector('[name=LINKEDIN_ACCESS_TOKEN]').value;
   const acct = document.querySelector('[name=LINKEDIN_ACCOUNT_ID]').value;
   try {
-    const r = await fetch('/test-linkedin?token=' + encodeURIComponent(token) + '&account=' + acct);
+    // A POST with the token in the body, so the token never shows up in an address or a log line.
+    const r = await fetch('/test-linkedin', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token: token, account: acct})
+    });
     const d = await r.json();
     s.className = 'status ' + (d.ok ? 'ok' : 'err');
     s.textContent = d.message;
@@ -278,6 +315,7 @@ async function testOllama() {
     s.textContent = d.message;
   } catch(e) { s.className = 'status err'; s.textContent = 'Test failed: ' + e; }
 }
+toggleAI(document.querySelector('[name=AI_PROVIDER]').value);
 </script>
 </body>
 </html>"""
@@ -298,60 +336,118 @@ a{color:#0A66C2;text-decoration:none;font-weight:600}a:hover{text-decoration:und
 </div></body></html>"""
 
 
+AI_PROVIDERS = ('ollama', 'anthropic', 'openai', 'none')
+MAX_BODY_BYTES = 64 * 1024
+
+
 class SetupHandler(http.server.BaseHTTPRequestHandler):
+    def _own_addresses(self):
+        """The addresses this wizard is opened under: localhost and 127.0.0.1 on its own port."""
+        port = self.server.server_address[1]
+        return {f'localhost:{port}', f'127.0.0.1:{port}'}
+
+    def _host_ok(self):
+        """True when the request names this wizard. Stops other web sites that point a name at 127.0.0.1."""
+        return (self.headers.get('Host') or '').strip().lower() in self._own_addresses()
+
+    def _from_own_page(self):
+        """True when a write comes from the wizard's own page.
+
+        The Origin header decides. Without one, or with "null", the Referer
+        must name the wizard. A request with neither is refused.
+        """
+        allowed = {f'http://{address}' for address in self._own_addresses()}
+        origin = (self.headers.get('Origin') or '').strip().lower()
+        if origin and origin != 'null':
+            return origin.rstrip('/') in allowed
+        parts = urllib.parse.urlsplit((self.headers.get('Referer') or '').strip().lower())
+        return f'{parts.scheme}://{parts.netloc}' in allowed
+
+    def _send(self, code, body, content_type='text/html; charset=utf-8'):
+        data = body.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, code, payload):
+        self._send(code, json.dumps(payload), 'application/json')
+
+    def _read_body(self):
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return ''
+        if length > MAX_BODY_BYTES:
+            # Far more than the form can send. Do not read it, and close the connection afterwards.
+            self.close_connection = True
+            return ''
+        return self.rfile.read(length).decode('utf-8', errors='replace')
+
     def do_GET(self):
-        if self.path == '/' or self.path.startswith('/?'):
+        if not self._host_ok():
+            self._send(403, 'This page only opens as http://localhost on this computer.', 'text/plain; charset=utf-8')
+            return
+        path = urllib.parse.urlsplit(self.path).path
+
+        if path == '/':
             env = _load_env()
             html = WIZARD_HTML
-            # Replace placeholders
+            # Replace placeholders. Values are escaped so a quote in a saved value cannot break the page.
             for key in ['LINKEDIN_ACCESS_TOKEN', 'LINKEDIN_ACCOUNT_ID', 'LINKEDIN_CLIENT_ID',
                         'LINKEDIN_CLIENT_SECRET', 'OLLAMA_MODEL', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
                         'EMAIL_SMTP_HOST', 'EMAIL_SMTP_PORT', 'EMAIL_SENDER', 'EMAIL_PASSWORD',
                         'BRAND_NAME', 'COMPANY_NAME', 'WEBHOOK_API_KEY']:
-                html = html.replace('{' + key + '}', env.get(key, ''))
+                html = html.replace('{' + key + '}', escape(env.get(key, ''), quote=True))
             theme = env.get('THEME', 'linkedin')
             html = html.replace('{theme_linkedin}', 'selected' if theme == 'linkedin' else '')
             html = html.replace('{theme_dark}', 'selected' if theme == 'dark' else '')
             html = html.replace('{theme_corporate}', 'selected' if theme == 'corporate' else '')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html')
-            self.end_headers()
-            self.wfile.write(html.encode())
+            provider = (env.get('AI_PROVIDER') or 'ollama').strip().lower()
+            provider = {'claude': 'anthropic'}.get(provider, provider)
+            if provider not in AI_PROVIDERS:
+                provider = 'ollama'
+            for name in AI_PROVIDERS:
+                html = html.replace('{ai_' + name + '}', 'selected' if name == provider else '')
+            self._send(200, html)
 
-        elif self.path.startswith('/test-linkedin'):
-            parsed = urllib.parse.urlparse(self.path)
-            params = urllib.parse.parse_qs(parsed.query)
-            token = params.get('token', [''])[0]
-            account = params.get('account', [''])[0]
-            ok, msg = _test_linkedin(token, account)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({'ok': ok, 'message': msg}).encode())
-
-        elif self.path == '/test-ollama':
+        elif path == '/test-ollama':
             ok, msg = _test_ollama()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({'ok': ok, 'message': msg}).encode())
+            self._send_json(200, {'ok': ok, 'message': msg})
+
+        elif path == '/test-linkedin':
+            # The token goes in the body of a POST, never in an address.
+            self._send_json(405, {'ok': False, 'message': 'Use the Test Connection button on the page.'})
 
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send(404, 'Not found', 'text/plain; charset=utf-8')
 
     def do_POST(self):
-        if self.path == '/save':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode()
-            params = urllib.parse.parse_qs(body)
+        # Read what was sent before answering, so a refusal reaches the caller as a clean 403.
+        sent = self._read_body()
+        if not self._host_ok() or not self._from_own_page():
+            self._send(403, 'Changes are accepted only from the setup page itself.', 'text/plain; charset=utf-8')
+            return
+        path = urllib.parse.urlsplit(self.path).path
 
+        if path == '/save':
+            params = urllib.parse.parse_qs(sent)
+
+            # Only the wizard's own settings are taken from the form. Other names are ignored.
             env = _load_env()
             for key, vals in params.items():
-                env[key] = vals[0]
+                if key in WIZARD_KEYS:
+                    env[key] = _one_line(vals[0])
 
             # Handle AI provider selection
-            ai_provider = params.get('AI_PROVIDER', ['ollama'])[0]
+            ai_provider = _one_line(params.get('AI_PROVIDER', ['ollama'])[0]).lower()
+            if ai_provider not in AI_PROVIDERS:
+                ai_provider = 'ollama'
+            env['AI_PROVIDER'] = ai_provider
             if ai_provider == 'none':
                 env['AI_INSIGHTS_ENABLED'] = 'false'
                 env['OLLAMA_ENABLED'] = 'false'
@@ -365,26 +461,36 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
             _save_env(env)
 
             n8n_port = env.get('N8N_PORT', '5678')
-            html = SUCCESS_HTML.replace('{n8n_port}', n8n_port)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html')
-            self.end_headers()
-            self.wfile.write(html.encode())
+            if not n8n_port.isdigit():
+                n8n_port = '5678'
+            self._send(200, SUCCESS_HTML.replace('{n8n_port}', n8n_port))
+
+        elif path == '/test-linkedin':
+            try:
+                body = json.loads(sent or '{}')
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            ok, msg = _test_linkedin(str(body.get('token') or ''), str(body.get('account') or ''))
+            self._send_json(200, {'ok': ok, 'message': msg})
+
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send(404, 'Not found', 'text/plain; charset=utf-8')
 
     def log_message(self, format, *args):
-        print(f"  [Setup] {args[0]}", file=sys.stderr)
+        # Method and path only. Anything after "?" is left out of the log.
+        line = str(args[0]) if args else ''
+        print(f"  [Setup] {line.split('?', 1)[0]}", file=sys.stderr)
 
 
 def main():
     print(f"Starting setup wizard at http://localhost:{PORT}", file=sys.stderr)
     print(f"Opening browser...", file=sys.stderr)
-    server = http.server.HTTPServer(('', PORT), SetupHandler)
+    server = http.server.HTTPServer((HOST, PORT), SetupHandler)
     try:
         webbrowser.open(f'http://localhost:{PORT}')
-    except:
+    except Exception:
         pass
     print(f"Setup wizard running at http://localhost:{PORT}", file=sys.stderr)
     print(f"Press Ctrl+C to stop", file=sys.stderr)

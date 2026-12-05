@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `GET /api/insights/<report>` only returns stored insights and never calls an AI model. A custom prompt and the force flag are accepted on POST only, AI runs are limited to one per report per minute, and downloads never call a model
 - Rebuilding a deck and the LinkedIn connection checks are POST only
 - Creative images for the slides are fetched only from LinkedIn media hosts, over https, without redirects, with a size limit and an image type check, and never from a private or local address. Local images are read only from `samples/creatives`
+- The setup wizard (`python -m src.setup_wizard`) shows and saves tokens, so it now listens on this computer only (it used to listen on every network address), answers only as `localhost` or `127.0.0.1`, and takes changes only from its own page. Its LinkedIn test is a POST, so the token is no longer in an address or a log line. Saving keeps settings the wizard does not know, and its connection test no longer uses a fixed, retired LinkedIn API version
 
 ### Fixed
 - The sample report page and the budget page returned a server error on the bundled sample
