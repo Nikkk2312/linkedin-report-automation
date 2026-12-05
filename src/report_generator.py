@@ -8,9 +8,7 @@ import json
 import sys
 import os
 import math
-import requests
 from datetime import datetime
-from io import BytesIO
 from collections import defaultdict
 
 from pptx import Presentation
@@ -37,55 +35,19 @@ from .formatters import (
     format_number, format_ctr, calc_ctr_value, format_date_ordinal,
     abbreviate_number, format_currency, format_percentage,
 )
-
-
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-# Image formats PowerPoint can embed.
-_IMAGE_FORMATS = {'PNG', 'JPEG', 'GIF', 'BMP', 'TIFF'}
-
-
-def _remote_images_allowed():
-    """Creative images on the web are fetched unless REPORT_FETCH_IMAGES=false."""
-    return os.environ.get('REPORT_FETCH_IMAGES', 'true').strip().lower() != 'false'
+from .image_loader import load_image
 
 
 def download_image(url, timeout=10):
     """Load a creative image and return (BytesIO, width, height), or None.
 
-    ``url`` may be an http(s) address or a path inside the project folder
-    (the bundled sample uses ``samples/creatives/...``). Anything that is not
-    a picture PowerPoint can embed (an SVG, an HTML error page, a missing
-    file) gives None, so one bad image can never break the whole deck.
+    The address is untrusted, so the loading rules live in one place:
+    ``src/image_loader.py``. In short, a remote image must be an https
+    address on a LinkedIn media host, and a local one must be a file inside
+    ``samples/creatives``. Anything else gives None and the slide shows a
+    placeholder card.
     """
-    if not url or not isinstance(url, str):
-        return None
-    try:
-        if url.lower().startswith(('http://', 'https://')):
-            if not _remote_images_allowed():
-                return None
-            r = requests.get(url, timeout=timeout)
-            if r.status_code != 200:
-                return None
-            raw = r.content
-        else:
-            path = os.path.realpath(os.path.join(_PROJECT_ROOT, url))
-            root = os.path.realpath(_PROJECT_ROOT)
-            if os.path.commonpath([path, root]) != root or not os.path.isfile(path):
-                return None
-            with open(path, 'rb') as f:
-                raw = f.read()
-        from PIL import Image
-        with Image.open(BytesIO(raw)) as img:
-            if img.format not in _IMAGE_FORMATS:
-                return None
-            width, height = img.size
-        if not width or not height:
-            return None
-        return BytesIO(raw), width, height
-    except Exception as e:
-        print(f"  Warning: Could not load image: {e}", file=sys.stderr)
-    return None
+    return load_image(url, timeout=timeout)
 
 
 def _add_fitted_picture(slide, image, left, top, box):
