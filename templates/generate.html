@@ -15,6 +15,7 @@
     </div>
 
     <form method="POST" action="{{ url_for('generate') }}" id="generateForm">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <!-- Step 1: Credentials -->
       <div style="background:var(--hover);border-radius:10px;padding:20px;margin-bottom:20px;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">

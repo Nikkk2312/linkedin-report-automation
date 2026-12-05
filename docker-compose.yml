@@ -13,6 +13,8 @@ services:
     environment:
       - FLASK_HOST=0.0.0.0
       - FLASK_PORT=5000
+      # The address you open in the browser. Needed when FLASK_PORT in .env is not 5000.
+      - ALLOWED_HOSTS=localhost:${FLASK_PORT:-5000},127.0.0.1:${FLASK_PORT:-5000},${ALLOWED_HOSTS:-}
     restart: unless-stopped
 
   n8n:

@@ -21,6 +21,7 @@
       <span class="badge badge-neutral">PPTX</span>
     </div>
     <form method="POST" action="{{ url_for('generate') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="token" value="{{ env.get('LINKEDIN_ACCESS_TOKEN', '') }}">
       <input type="hidden" name="account_id" value="{{ env.get('LINKEDIN_ACCOUNT_ID', '') }}">
       <input type="hidden" name="campaigns" value="{{ t.campaigns }}">

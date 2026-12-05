@@ -30,7 +30,12 @@
   <a href="{{ url_for('roi_calculator', report_name=report_name) }}" class="btn btn-outline btn-sm">&#128178; ROI</a>
   <a href="{{ url_for('budget_pacing', report_name=report_name) }}" class="btn btn-outline btn-sm">&#9201; Pacing</a>
   <a href="{{ url_for('creative_gallery', report_name=report_name) }}" class="btn btn-outline btn-sm">&#127912; Creatives</a>
-  <a href="{{ url_for('regenerate_from_data', report_name=report_name) }}" class="btn btn-ghost btn-sm" title="Regenerate PPTX from saved data">&#128260; Regenerate</a>
+  {% if not demo_mode %}
+  <form method="POST" action="{{ url_for('regenerate_from_data', report_name=report_name) }}" style="display:inline;margin:0;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" class="btn btn-ghost btn-sm" title="Regenerate PPTX from saved data">&#128260; Regenerate</button>
+  </form>
+  {% endif %}
   <span style="flex:1;"></span>
   <button class="btn btn-ghost btn-sm" id="favBtn" onclick="toggleFavorite()" title="Toggle favorite" style="font-size:18px;">&#9734;</button>
   <span class="badge badge-info" style="align-self:center;font-size:14px;">{{ report_date }}</span>

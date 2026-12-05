@@ -12,6 +12,7 @@ loaded on first start, and the Import page builds a report from a CSV file.
 """
 
 import csv
+import hmac
 import io
 import json
 import logging
@@ -24,10 +25,11 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import (
     Flask, Response, render_template, request, redirect, url_for,
-    flash, send_file, jsonify, send_from_directory,
+    flash, send_file, jsonify, send_from_directory, session,
 )
 from werkzeug.exceptions import HTTPException
 
@@ -141,6 +143,10 @@ app = Flask(__name__, template_folder=str(BASE_DIR / 'templates'),
             static_folder=str(BASE_DIR / 'static'))
 app.secret_key = os.environ.get('FLASK_SECRET_KEY') or secrets.token_hex(32)
 app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024  # uploads: 8 MB is plenty for a CSV
+# The session cookie carries the CSRF token. Scripts on a page cannot read it,
+# and browsers do not send it with requests made by other sites.
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(levelname)s - %(message)s')
@@ -248,10 +254,103 @@ _SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 _.()\-]{0,180}$')
 DEMO_MESSAGE = 'This is a read-only demo. Run the app on your own computer to do this.'
 # Harmless writes that stay open in demo mode.
 _DEMO_OPEN_WRITES = {'mark_notifications_read', 'clear_notifications'}
-# GET routes that write files, call LinkedIn or show settings.
-_DEMO_BLOCKED_READS = {'test_linkedin', 'api_list_campaigns', 'regenerate_from_data',
-                       'export_pdf', 'export_settings'}
+# GET routes that write files or show settings.
+_DEMO_BLOCKED_READS = {'export_pdf', 'export_settings'}
 _WRITE_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
+CSRF_HEADER = 'X-CSRF-Token'
+
+
+def _listen_port():
+    """The port this app answers on: PORT on a host, else FLASK_PORT, else 5000."""
+    try:
+        return int(os.environ.get('PORT') or os.environ.get('FLASK_PORT') or 5000)
+    except ValueError:
+        return 5000
+
+
+def _trusted_hosts():
+    """The host[:port] values this app's own pages are served from.
+
+    The list is built from the app's settings only: localhost and 127.0.0.1
+    on the app's port, plus ALLOWED_HOSTS (comma separated) for a deployed
+    address. Render and Codespaces name their own public host in the
+    environment, so those are added too. Nothing here is read from the
+    request, because the caller controls every request header.
+    """
+    port = _listen_port()
+    names = [f'{name}:{port}' for name in ('localhost', '127.0.0.1', '[::1]')]
+    names += os.environ.get('ALLOWED_HOSTS', '').split(',')
+    names.append(os.environ.get('RENDER_EXTERNAL_HOSTNAME', ''))
+    codespace = os.environ.get('CODESPACE_NAME', '').strip()
+    forward_domain = os.environ.get('GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN', '').strip()
+    if codespace and forward_domain:
+        names.append(f'{codespace}-{port}.{forward_domain}')
+    hosts = set()
+    for name in names:
+        name = name.strip().lower()
+        if '://' in name:
+            name = name.split('://', 1)[1]
+        name = name.split('/', 1)[0]
+        if not name:
+            continue
+        hosts.add(name)
+        for default_port in (':80', ':443'):  # browsers leave the default port out
+            if name.endswith(default_port):
+                hosts.add(name[:-len(default_port)])
+    return hosts
+
+
+def _site_of(url):
+    """host[:port] of an Origin or Referer value, in lower case. '' when it is not a web address."""
+    try:
+        parts = urlsplit(str(url or '').strip())
+        host = (parts.hostname or '').lower()
+        port = parts.port
+    except ValueError:
+        return ''
+    if parts.scheme not in ('http', 'https') or not host:
+        return ''
+    if ':' in host:  # an IPv6 address
+        host = f'[{host}]'
+    default_port = 443 if parts.scheme == 'https' else 80
+    return host if port in (None, default_port) else f'{host}:{port}'
+
+
+def _same_site_request():
+    """True when a write request was sent by one of this app's own pages.
+
+    The Origin header decides. A missing Origin, or the value "null", counts
+    as another site unless the Referer names a trusted host.
+    """
+    trusted = _trusted_hosts()
+    origin = request.headers.get('Origin', '').strip()
+    if origin and origin.lower() != 'null':
+        return _site_of(origin) in trusted
+    referer = request.headers.get('Referer', '').strip()
+    return bool(referer) and _site_of(referer) in trusted
+
+
+def _csrf_token():
+    """The token of this browser session. Pages send it back with every write."""
+    token = session.get('csrf_token')
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session['csrf_token'] = token
+    return token
+
+
+def _csrf_ok():
+    """True when the request carries this session's token (header or form field)."""
+    expected = str(session.get('csrf_token') or '')
+    sent = request.headers.get(CSRF_HEADER, '') or request.form.get('csrf_token', '')
+    return bool(expected) and bool(sent) and hmac.compare_digest(expected, str(sent))
+
+
+def _refuse_write(code, message):
+    """Answer 403 to a write that did not come from this app's own pages."""
+    if _wants_json() or request.is_json:
+        return jsonify({'ok': False, 'error': code, 'message': message}), 403
+    return render_template('error.html', code=403, message=message), 403
 
 
 def _safe_report_name(name):
@@ -286,14 +385,7 @@ def _guard_request():
 
     writing = request.method in _WRITE_METHODS
 
-    # 2. A page on another site must not be able to post to this app.
-    origin = request.headers.get('Origin')
-    if writing and origin and origin != 'null':
-        own_hosts = {request.host, request.headers.get('X-Forwarded-Host', '')}
-        if origin.split('://', 1)[-1].rstrip('/') not in own_hosts:
-            return jsonify({'ok': False, 'error': 'Cross-site requests are not allowed.'}), 403
-
-    # 3. The hosted demo is read-only.
+    # 2. The hosted demo is read-only.
     if demo_mode():
         blocked_write = writing and request.endpoint not in _DEMO_OPEN_WRITES
         if blocked_write or request.endpoint in _DEMO_BLOCKED_READS:
@@ -301,7 +393,19 @@ def _guard_request():
                 return jsonify({'ok': False, 'demo': True, 'error': DEMO_MESSAGE,
                                 'message': DEMO_MESSAGE}), 403
             flash(DEMO_MESSAGE, 'error')
-            return redirect(request.path if blocked_write else url_for('dashboard'))
+            # Go back to the page that was posted to, when it can be opened with a GET.
+            rule = request.url_rule
+            reopen = blocked_write and rule is not None and 'GET' in rule.methods
+            return redirect(request.path if reopen else url_for('dashboard'))
+
+    # 3. A write must come from one of this app's own pages. Two checks:
+    #    the Origin (or Referer) must be a trusted host, and the request must
+    #    carry the CSRF token of the browser session.
+    if writing:
+        if not _same_site_request():
+            return _refuse_write('cross_site', 'Cross-site requests are not allowed.')
+        if not _csrf_ok():
+            return _refuse_write('csrf', 'This page is out of date. Reload it and try again.')
     return None
 
 
@@ -315,7 +419,20 @@ def _after_request(response):
 
 @app.context_processor
 def _template_globals():
-    return {'demo_mode': demo_mode(), 'app_version': APP_VERSION}
+    return {'demo_mode': demo_mode(), 'app_version': APP_VERSION, 'csrf_token': _csrf_token}
+
+
+@app.route('/api/csrf-token')
+def api_csrf_token():
+    """The CSRF token of this session, for scripts.
+
+    A script keeps the session cookie from this answer and sends the token
+    back in the X-CSRF-Token header, together with an Origin header that
+    names this app (for example http://localhost:5000), on every write.
+    """
+    response = jsonify({'ok': True, 'csrf_token': _csrf_token(), 'header': CSRF_HEADER})
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @app.errorhandler(404)
@@ -1124,9 +1241,12 @@ def sample_file(sample_path):
     return send_from_directory(str(SAMPLES_DIR), sample_path)
 
 
-@app.route('/regenerate/<report_name>')
+@app.route('/regenerate/<report_name>', methods=['POST'])
 def regenerate_from_data(report_name):
-    """Rebuild the PowerPoint from the saved report data (no LinkedIn call)."""
+    """Rebuild the PowerPoint from the saved report data (no LinkedIn call).
+
+    POST only: a rebuild rewrites a file and can call the AI model.
+    """
     data = _load_report(report_name)
     if data is None:
         flash('JSON data not found for this report.', 'error')
@@ -1531,11 +1651,12 @@ def settings():
 # --- API Routes --------------------------------------------------------------
 
 def _linkedin_args():
-    """Token, account and status from a JSON body (preferred) or the query string."""
-    body = _body() if request.method == 'POST' else {}
-    token = str(body.get('token') or request.args.get('token', '')).strip()
-    account = str(body.get('account') or request.args.get('account', '')).strip()
-    status = str(body.get('status') or request.args.get('status', '')).strip()
+    """Token, account and status from the JSON body. Never from the address,
+    so a token cannot end up in a server log or the browser history."""
+    body = _body()
+    token = str(body.get('token') or '').strip()
+    account = str(body.get('account') or '').strip()
+    status = str(body.get('status') or '').strip()
     return token, account, status
 
 
@@ -1556,7 +1677,7 @@ def _linkedin_problem(resp):
     return f'LinkedIn API error {code}: {resp.text[:200]}'
 
 
-@app.route('/api/test-linkedin', methods=['GET', 'POST'])
+@app.route('/api/test-linkedin', methods=['POST'])
 def test_linkedin():
     """Check a LinkedIn access token against an ad account."""
     token, account, _ = _linkedin_args()
@@ -1577,7 +1698,7 @@ def test_linkedin():
         return jsonify({'ok': False, 'message': f'Could not reach LinkedIn: {e}'})
 
 
-@app.route('/api/list-campaigns', methods=['GET', 'POST'])
+@app.route('/api/list-campaigns', methods=['POST'])
 def api_list_campaigns():
     """Fetch campaigns from LinkedIn for the campaign picker."""
     token, account, status = _linkedin_args()  # status: 'active' or 'all'
@@ -2730,7 +2851,7 @@ def run_settings():
     debugger page lets a visitor run code.
     """
     hosted = bool(os.environ.get('RENDER')) or bool(os.environ.get('PORT'))
-    port = int(os.environ.get('PORT') or os.environ.get('FLASK_PORT') or 5000)
+    port = _listen_port()
     host = os.environ.get('FLASK_HOST') or ('0.0.0.0' if hosted else '127.0.0.1')
     local_only = host in ('127.0.0.1', 'localhost', '::1')
     debug = _flag('FLASK_DEBUG', False) and local_only and not hosted and not demo_mode()

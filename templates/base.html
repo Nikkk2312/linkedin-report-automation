@@ -3,6 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<script>
+// Every write this page sends to its own server carries the CSRF token.
+(function() {
+  var token = document.querySelector('meta[name="csrf-token"]').content;
+  var realFetch = window.fetch;
+  window.fetch = function(input, init) {
+    init = init || {};
+    var method = String(init.method || (input && input.method) || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      var url = typeof input === 'string' ? input : input.url;
+      if (new URL(url, window.location.href).origin === window.location.origin) {
+        var headers = new Headers(init.headers || (typeof input === 'string' ? {} : input.headers) || {});
+        headers.set('X-CSRF-Token', token);
+        init.headers = headers;
+      }
+    }
+    return realFetch.call(this, input, init);
+  };
+})();
+</script>
 <title>{% block title %}LinkedIn Report Automation{% endblock %}</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='4' fill='%230A66C2'/><text x='6' y='24' font-size='22' fill='white' font-weight='bold'>in</text></svg>">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>

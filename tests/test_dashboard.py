@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from flask.testing import FlaskClient  # noqa: E402
+from werkzeug.datastructures import Headers  # noqa: E402
+
 import app as dashboard  # noqa: E402
 from src import metrics  # noqa: E402
 from src.csv_import import report_from_csv, report_from_upload  # noqa: E402
@@ -31,7 +34,38 @@ SECRET_KEYS = (
     'OPENAI_API_KEY', 'EMAIL_SENDER', 'EMAIL_PASSWORD', 'SLACK_WEBHOOK_URL',
     'REPORT_RECIPIENTS', 'AI_PROVIDER', 'AI_INSIGHTS_ENABLED', 'OLLAMA_ENABLED',
     'DEMO_MODE', 'RENDER', 'PORT', 'FLASK_DEBUG', 'FLASK_HOST', 'FLASK_PORT',
+    'ALLOWED_HOSTS', 'RENDER_EXTERNAL_HOSTNAME', 'CODESPACE_NAME',
+    'GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN', 'REPORT_IMAGE_HOSTS', 'REPORT_FETCH_IMAGES',
 )
+
+APP_ORIGIN = 'http://localhost:5000'
+WRITE_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
+
+
+class PageClient(FlaskClient):
+    """A test client that acts like the app's own pages.
+
+    Every write carries the Origin header and the CSRF token of the session,
+    as the pages do. Pass bare=True to send a write with neither, the way a
+    script or a page on another site would.
+    """
+
+    def open(self, *args, **kwargs):
+        bare = kwargs.pop('bare', False)
+        if str(kwargs.get('method', 'GET')).upper() in WRITE_METHODS and not bare:
+            headers = Headers(kwargs.get('headers'))
+            if 'Origin' not in headers:
+                headers['Origin'] = APP_ORIGIN
+            if 'X-CSRF-Token' not in headers:
+                headers['X-CSRF-Token'] = self.csrf_token()
+            kwargs['headers'] = headers
+        return super().open(*args, **kwargs)
+
+    def csrf_token(self):
+        return super().open('/api/csrf-token').get_json()['csrf_token']
+
+
+dashboard.app.test_client_class = PageClient
 
 # Three made-up campaigns with round numbers, so every ratio can be checked by hand.
 #   A: 10,000 impressions, 100 clicks, $500.00, 200 engagements, 10 leads
@@ -367,9 +401,9 @@ class SafetyTests(DashboardCase):
                                     headers={'Origin': 'https://elsewhere.example'})
         self.assertEqual(response.status_code, 403)
         self.assertTrue((dashboard.OUTPUT_DIR / 'one.json').is_file())
-        response = self.client.post('/api/delete-report/one',
-                                    headers={'Origin': 'http://localhost'})
+        response = self.client.post('/api/delete-report/one')  # from the app's own page
         self.assertEqual(response.status_code, 200)
+        self.assertFalse((dashboard.OUTPUT_DIR / 'one.json').is_file())
 
     def test_debugger_is_off_unless_asked_for_locally(self):
         self.assertEqual(dashboard.run_settings(), ('127.0.0.1', 5000, False))
@@ -461,10 +495,18 @@ class DemoModeTests(DashboardCase):
         self.assertFalse(dashboard.STATE_PATH.exists())
 
     def test_outside_calls_are_blocked(self):
-        for url in ('/api/test-linkedin', '/api/list-campaigns', '/api/export-settings',
-                    '/api/export-pdf/report_data_demo', '/regenerate/report_data_demo'):
+        for url in ('/api/export-settings', '/api/export-pdf/report_data_demo'):
             response = self.client.get(url)
             self.assertIn(response.status_code, (302, 403), url)
+        with mock.patch('requests.get') as get:
+            for url in ('/api/test-linkedin', '/api/list-campaigns',
+                        '/api/insights/report_data_demo'):
+                response = self.client.post(url, json={'token': 'abc', 'account': '123'})
+                self.assertEqual(response.status_code, 403, url)
+                self.assertIn('read-only demo', response.get_json()['error'])
+            response = self.client.post('/regenerate/report_data_demo')
+            self.assertEqual(response.status_code, 302)
+            get.assert_not_called()
 
 
 class NoCredentialsTests(DashboardCase):
@@ -693,6 +735,143 @@ class DateAndTrendTests(DashboardCase):
 
     def test_count_of_metrics_backs_the_readme_claim(self):
         self.assertGreaterEqual(metrics.count_metrics(), 80)
+
+
+class WriteGuardTests(DashboardCase):
+    """Writes are accepted from the app's own pages only."""
+
+    def setUp(self):
+        super().setUp()
+        self.put('one', {'campaigns': [dict(HAND_MADE['campaigns'][0])]})
+        self.token = self.client.csrf_token()
+
+    def delete(self, **headers):
+        return self.client.post('/api/delete-report/one', headers=headers, bare=True)
+
+    def still_there(self):
+        return (dashboard.OUTPUT_DIR / 'one.json').is_file()
+
+    def test_write_without_origin_or_referer_is_refused(self):
+        response = self.delete(**{'X-CSRF-Token': self.token})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()['error'], 'cross_site')
+        self.assertTrue(self.still_there())
+
+    def test_write_with_origin_null_is_refused(self):
+        response = self.delete(**{'Origin': 'null', 'X-CSRF-Token': self.token})
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.still_there())
+
+    def test_host_headers_from_the_caller_are_not_trusted(self):
+        # The caller names its own site in Host and X-Forwarded-Host. That must not help.
+        for extra in ({'Host': 'evil.example'}, {'X-Forwarded-Host': 'evil.example'},
+                      {'Host': 'evil.example', 'X-Forwarded-Host': 'evil.example'}):
+            headers = {'Origin': 'http://evil.example', 'X-CSRF-Token': self.token}
+            headers.update(extra)
+            response = self.delete(**headers)
+            self.assertEqual(response.status_code, 403, extra)
+        self.assertTrue(self.still_there())
+
+    def test_other_ports_and_lookalike_hosts_are_refused(self):
+        for origin in ('http://localhost:5001', 'http://localhost', 'http://localhost.evil.example:5000',
+                       'http://127.0.0.1.evil.example:5000', 'https://elsewhere.example',
+                       'file://localhost:5000', 'javascript:alert(1)', 'http://'):
+            response = self.delete(**{'Origin': origin, 'X-CSRF-Token': self.token})
+            self.assertEqual(response.status_code, 403, origin)
+        self.assertTrue(self.still_there())
+
+    def test_referer_is_used_only_when_there_is_no_origin(self):
+        response = self.delete(**{'Referer': 'http://evil.example/page', 'X-CSRF-Token': self.token})
+        self.assertEqual(response.status_code, 403)
+        # A wrong Origin is not rescued by a good Referer.
+        response = self.delete(**{'Origin': 'http://evil.example', 'X-CSRF-Token': self.token,
+                                  'Referer': APP_ORIGIN + '/report/one'})
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.still_there())
+        response = self.delete(**{'Referer': APP_ORIGIN + '/report/one', 'X-CSRF-Token': self.token})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.still_there())
+
+    def test_trusted_origin_without_the_csrf_token_is_refused(self):
+        response = self.delete(Origin=APP_ORIGIN)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()['error'], 'csrf')
+        response = self.delete(**{'Origin': APP_ORIGIN, 'X-CSRF-Token': 'not-the-token'})
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.still_there())
+
+    def test_token_of_another_session_is_refused(self):
+        other = dashboard.app.test_client()
+        other_token = other.csrf_token()
+        self.assertNotEqual(other_token, self.token)
+        response = self.delete(**{'Origin': APP_ORIGIN, 'X-CSRF-Token': other_token})
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.still_there())
+
+    def test_own_page_write_works_on_localhost_and_127(self):
+        for origin in (APP_ORIGIN, 'http://127.0.0.1:5000'):
+            self.put('one', {'campaigns': [dict(HAND_MADE['campaigns'][0])]})
+            response = self.delete(**{'Origin': origin, 'X-CSRF-Token': self.token})
+            self.assertEqual(response.status_code, 200, origin)
+            self.assertFalse(self.still_there())
+
+    def test_form_posts_need_the_token_field(self):
+        csv_file = lambda: (io.BytesIO(b'campaign,impressions,clicks\nA,1000,10\n'), 'mine.csv')  # noqa: E731
+        response = self.client.post('/import', data={'file': csv_file()},
+                                    headers={'Origin': APP_ORIGIN}, bare=True)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('out of date', response.get_data(as_text=True))
+        self.assertFalse((dashboard.OUTPUT_DIR / 'Imported_mine.json').exists())
+        response = self.client.post('/import', data={'file': csv_file(), 'csrf_token': self.token},
+                                    headers={'Origin': APP_ORIGIN}, bare=True)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue((dashboard.OUTPUT_DIR / 'Imported_mine.json').is_file())
+
+    def test_every_page_form_carries_the_token(self):
+        for url in ('/import', '/generate', '/settings', '/schedules', '/alerts', '/templates',
+                    '/report/one'):
+            html = self.page(url)
+            self.assertIn('name="csrf-token"', html, url)
+            forms = html.lower().count('<form method="post"')
+            self.assertGreaterEqual(forms, 1, url)
+            self.assertEqual(html.count('name="csrf_token" value="%s"' % self.token), forms, url)
+
+    def test_allowed_hosts_setting_adds_a_deployed_address(self):
+        headers = {'Origin': 'https://reports.example.org', 'X-CSRF-Token': self.token}
+        self.assertEqual(self.delete(**headers).status_code, 403)
+        os.environ['ALLOWED_HOSTS'] = 'other.example.org, https://reports.example.org/'
+        self.assertEqual(self.delete(**headers).status_code, 200)
+
+    def test_trusted_hosts_come_from_settings_only(self):
+        self.assertEqual(dashboard._trusted_hosts(),
+                         {'localhost:5000', '127.0.0.1:5000', '[::1]:5000'})
+        os.environ['FLASK_PORT'] = '8080'
+        self.assertIn('localhost:8080', dashboard._trusted_hosts())
+        self.assertNotIn('localhost:5000', dashboard._trusted_hosts())
+        os.environ['RENDER_EXTERNAL_HOSTNAME'] = 'my-demo.onrender.com'
+        os.environ['CODESPACE_NAME'] = 'my-space'
+        os.environ['GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN'] = 'app.github.dev'
+        hosts = dashboard._trusted_hosts()
+        self.assertIn('my-demo.onrender.com', hosts)
+        self.assertIn('my-space-8080.app.github.dev', hosts)
+        self.assertEqual(dashboard._site_of('https://my-demo.onrender.com/x'), 'my-demo.onrender.com')
+        self.assertEqual(dashboard._site_of('HTTP://LocalHost:8080/'), 'localhost:8080')
+        self.assertEqual(dashboard._site_of('http://[::1]:8080'), '[::1]:8080')
+        self.assertEqual(dashboard._site_of('null'), '')
+
+    def test_routes_that_do_work_do_not_answer_get(self):
+        with mock.patch('requests.get') as get:
+            for url in ('/api/test-linkedin?token=abc&account=123',
+                        '/api/list-campaigns?token=abc&account=123', '/regenerate/one'):
+                self.assertEqual(self.client.get(url).status_code, 405, url)
+            get.assert_not_called()
+
+    def test_rebuild_is_a_post_from_the_page(self):
+        response = self.client.post('/regenerate/one')
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue((dashboard.OUTPUT_DIR / 'one.pptx').is_file())
+        response = self.client.post('/regenerate/one', bare=True)
+        self.assertEqual(response.status_code, 403)
 
 
 if __name__ == '__main__':

@@ -57,6 +57,7 @@
     <div class="card">
       <h3 style="margin-bottom:14px;">Create Alert</h3>
       <form method="POST" action="{{ url_for('alerts_page') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
           <label>Alert Name</label>
           <input type="text" name="name" placeholder="CTR Below Benchmark" required>
