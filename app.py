@@ -289,7 +289,9 @@ def _trusted_hosts():
     port = _listen_port()
     names = [f'{name}:{port}' for name in ('localhost', '127.0.0.1', '[::1]')]
     names += os.environ.get('ALLOWED_HOSTS', '').split(',')
+    # Render sets both of these to the public address of the app. Either one is enough.
     names.append(os.environ.get('RENDER_EXTERNAL_HOSTNAME', ''))
+    names.append(os.environ.get('RENDER_EXTERNAL_URL', ''))
     codespace = os.environ.get('CODESPACE_NAME', '').strip()
     forward_domain = os.environ.get('GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN', '').strip()
     if codespace and forward_domain:

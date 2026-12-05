@@ -385,7 +385,7 @@ The app has no login. Keep `DEMO_MODE=true` on any address other people can reac
 python -m unittest discover tests
 ```
 
-234 tests. They cover the number maths against hand-worked figures, the sample report on every page, CSV import, empty and broken data, demo mode, the no-credentials paths for AI, email, LinkedIn and PDF, alerts and schedules, the deck, and the safety checks (writes from other sites, the insights API, image loading, the setup wizard). No test needs the network.
+235 tests. They cover the number maths against hand-worked figures, the sample report on every page, CSV import, empty and broken data, demo mode, the no-credentials paths for AI, email, LinkedIn and PDF, alerts and schedules, the deck, and the safety checks (writes from other sites, the insights API, image loading, the setup wizard). No test needs the network.
 GitHub Actions runs them on Linux, Windows and macOS, builds a deck from the sample and from the CSV, and runs `scripts/smoke_check.py`.
 
 ## Honest limits

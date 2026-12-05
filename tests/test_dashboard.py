@@ -34,7 +34,7 @@ SECRET_KEYS = (
     'OPENAI_API_KEY', 'EMAIL_SENDER', 'EMAIL_PASSWORD', 'SLACK_WEBHOOK_URL',
     'REPORT_RECIPIENTS', 'AI_PROVIDER', 'AI_INSIGHTS_ENABLED', 'OLLAMA_ENABLED',
     'DEMO_MODE', 'RENDER', 'PORT', 'FLASK_DEBUG', 'FLASK_HOST', 'FLASK_PORT',
-    'ALLOWED_HOSTS', 'RENDER_EXTERNAL_HOSTNAME', 'CODESPACE_NAME',
+    'ALLOWED_HOSTS', 'RENDER_EXTERNAL_HOSTNAME', 'RENDER_EXTERNAL_URL', 'CODESPACE_NAME',
     'GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN', 'REPORT_IMAGE_HOSTS', 'REPORT_FETCH_IMAGES',
 )
 
@@ -513,6 +513,40 @@ class DemoModeTests(DashboardCase):
         self.assertIn('renderInsights(', html)
         self.assertIn('"insights_source": "rules"', html)
         self.assertNotIn('"insights": []', html)
+
+    def test_demo_pages_can_still_post_on_the_hosted_address(self):
+        """The two writes a demo page makes (the notification buttons) work under the public address.
+
+        A hosted copy is opened as https://<name>.onrender.com, not as localhost.
+        Render puts that address in the environment, and the app trusts it.
+        """
+        os.environ['RENDER'] = 'true'
+        os.environ['PORT'] = '10000'
+        token = self.client.csrf_token()
+        live = 'https://my-demo.onrender.com'
+        own_page = {'Origin': live, 'X-CSRF-Token': token}
+        for setting, value in (('RENDER_EXTERNAL_HOSTNAME', 'my-demo.onrender.com'),
+                               ('RENDER_EXTERNAL_URL', 'https://my-demo.onrender.com')):
+            # Without the address from the platform, the public address is not trusted.
+            response = self.client.post('/api/notifications/read', bare=True, headers=own_page)
+            self.assertEqual(response.status_code, 403, setting)
+            self.assertEqual(response.get_json()['error'], 'cross_site')
+            os.environ[setting] = value
+            for url in ('/api/notifications/read', '/api/notifications/clear'):
+                response = self.client.post(url, bare=True, headers=own_page)
+                self.assertEqual(response.status_code, 200, (setting, url))
+            # Another site, a missing Origin and a missing token are still refused.
+            for headers in ({'Origin': 'https://elsewhere.example', 'X-CSRF-Token': token},
+                            {'Origin': 'https://my-demo.onrender.com.elsewhere.example', 'X-CSRF-Token': token},
+                            {'X-CSRF-Token': token},
+                            {'Origin': live}):
+                response = self.client.post('/api/notifications/read', bare=True, headers=headers)
+                self.assertEqual(response.status_code, 403, (setting, headers))
+            # Every other write stays read-only, also from the app's own page.
+            response = self.client.post('/api/delete-report/report_data_demo', bare=True, headers=own_page)
+            self.assertEqual(response.status_code, 403)
+            self.assertIn('read-only demo', response.get_json()['error'])
+            os.environ.pop(setting)
 
 
 class NoCredentialsTests(DashboardCase):
