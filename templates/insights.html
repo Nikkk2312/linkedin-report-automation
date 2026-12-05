@@ -6,16 +6,16 @@
 
 {% block content %}
 <div class="alert {% if ai.enabled %}alert-info{% else %}alert-warning{% endif %}" id="aiStatus">
-  {% if ai.enabled %}
-  <span>{{ ai.message }} Insights are written on demand from your campaign data. Click the button below to analyze.</span>
+  {% if ai.enabled and not demo_mode %}
+  <span>{{ ai.message }} The findings below come from fixed rules. Press the button to have the AI model write its own from your campaign data.</span>
   {% else %}
-  <span>{{ ai.message }} This page still works: the button below gives findings worked out by fixed rules from your numbers, plus the budget, audience and A/B test checks.</span>
+  <span>{{ ai.message }} This page still works: the findings below are worked out by fixed rules from your numbers, plus the budget, audience and A/B test checks.</span>
   {% endif %}
 </div>
 
-<div style="margin-bottom:16px;display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;">
+<div style="margin-bottom:16px;display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;{% if demo_mode or not ai.enabled %}display:none;{% endif %}" id="generateRow">
   <button class="btn btn-primary" id="generateBtn" onclick="generateInsights()">
-    {% if ai.enabled %}Generate AI Insights{% else %}Generate Insights{% endif %}
+    Generate AI Insights
   </button>
   <button class="btn btn-outline" id="refreshBtn" onclick="generateInsights(true)" style="display:none;">
     &#128260; Regenerate (Bypass Cache)
@@ -27,7 +27,7 @@
     <span class="spinner">&#9881;</span> Analyzing campaigns... This may take 30-60 seconds.
   </span>
 </div>
-<div class="card" style="margin-bottom:16px;">
+<div class="card" style="margin-bottom:16px;{% if demo_mode or not ai.enabled %}display:none;{% endif %}">
   <details>
     <summary style="cursor:pointer;font-size:15px;font-weight:600;color:var(--primary);">&#9881; Custom AI Prompt (optional)</summary>
     <div class="form-group" style="margin-top:10px;">
@@ -58,7 +58,7 @@
   <div id="insightsContainer">
     <div class="empty-state">
       <div class="icon">&#129504;</div>
-      <p>Click "{% if ai.enabled %}Generate AI Insights{% else %}Generate Insights{% endif %}" to analyze your campaigns.</p>
+      <p>No findings for this report. It may have no campaign data.</p>
     </div>
   </div>
 </div>
@@ -68,7 +68,7 @@
   <div id="budgetContainer">
     <div class="empty-state">
       <div class="icon">&#128176;</div>
-      <p>Budget optimization will appear after generating insights.</p>
+      <p>No budget suggestions for this report. They need at least two campaigns with spend.</p>
     </div>
   </div>
 </div>
@@ -78,7 +78,7 @@
   <div id="audienceContainer">
     <div class="empty-state">
       <div class="icon">&#128101;</div>
-      <p>Audience targeting recommendations will appear after generating insights.</p>
+      <p>No audience recommendations for this report. They need audience breakdown data, which a CSV import does not carry.</p>
     </div>
   </div>
 </div>
@@ -88,7 +88,7 @@
   <div id="abtestContainer">
     <div class="empty-state">
       <div class="icon">&#128172;</div>
-      <p>A/B test analysis will appear after generating insights.</p>
+      <p>No A/B test results for this report. They need a campaign with two or more creatives.</p>
     </div>
   </div>
 </div>
@@ -98,6 +98,120 @@ function esc(value) {
   return String(value === null || value === undefined ? '' : value)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+// Draw one set of insights on the page.
+function renderInsights(data, extra) {
+  var names = data.campaign_names || {};
+
+  // Say where the findings came from
+  var note = document.getElementById('sourceNote');
+  if (data.insights_source === 'rules') {
+    note.textContent = 'These findings come from fixed rules applied to your numbers, not from an AI model.' +
+      (extra ? ' The custom prompt is only used when an AI model is set up.' : '');
+    note.style.display = 'block';
+  } else if (data.insights_source === 'ai' && data.ai) {
+    note.textContent = 'Written by an AI model (' + data.ai.provider + '). Check the numbers before you share them.';
+    note.style.display = 'block';
+  } else {
+    note.style.display = 'none';
+  }
+
+  // Executive Summary
+  if (data.executive_summary) {
+    document.getElementById('summaryText').textContent = data.executive_summary;
+    document.getElementById('executiveSummary').style.display = 'block';
+  }
+
+  // Strategic Insights
+  if (data.insights && data.insights.length > 0) {
+    let html = '<div class="grid-2">';
+    data.insights.forEach(function(ins, i) {
+      const colors = ['#0A66C2', '#057A42', '#F5A623', '#8B5CF6', '#CC1C39'];
+      html += '<div class="card" style="border-left:3px solid ' + colors[i % 5] + ';">';
+      html += '<h3 style="color:' + colors[i % 5] + ';">' + esc(ins.title) + '</h3>';
+      html += '<p style="font-size:15px;margin:8px 0;line-height:1.6;">' + esc(ins.insight) + '</p>';
+      html += '<div style="background:var(--hover);border-radius:6px;padding:10px;font-size:15px;"><strong>Recommendation:</strong> ' + esc(ins.recommendation) + '</div>';
+      html += '</div>';
+    });
+    html += '</div>';
+    document.getElementById('insightsContainer').innerHTML = html;
+  }
+
+  // Budget Optimizer
+  if (data.budget && data.budget.length > 0) {
+    let html = '<div class="card"><h3>Budget Reallocation Suggestions</h3><div class="table-wrap"><table class="table"><thead><tr>';
+    html += '<th>Campaign</th><th>Score</th><th style="text-align:right">Current</th><th style="text-align:right">Suggested</th><th style="text-align:right">Change</th><th>Rationale</th></tr></thead><tbody>';
+    data.budget.forEach(function(b) {
+      const scoreClass = b.efficiency_score >= 60 ? 'score-high' : b.efficiency_score >= 30 ? 'score-mid' : 'score-low';
+      const changeColor = b.change > 0 ? 'var(--success)' : b.change < 0 ? 'var(--danger)' : 'var(--muted)';
+      html += '<tr>';
+      html += '<td style="font-weight:600;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(b.name) + '</td>';
+      html += '<td><div class="score ' + scoreClass + '">' + b.efficiency_score + '</div></td>';
+      html += '<td style="text-align:right">$' + b.current_spend.toLocaleString('en-US', {minimumFractionDigits:2}) + '</td>';
+      html += '<td style="text-align:right">$' + b.suggested_spend.toLocaleString('en-US', {minimumFractionDigits:2}) + '</td>';
+      html += '<td style="text-align:right;color:' + changeColor + ';font-weight:600;">' + b.change_pct + '</td>';
+      html += '<td style="font-size:14px;color:var(--muted);max-width:250px;">' + esc(b.rationale) + '</td>';
+      html += '</tr>';
+    });
+    html += '</tbody></table></div></div>';
+    document.getElementById('budgetContainer').innerHTML = html;
+  }
+
+  // Audience Recommendations
+  if (data.audience && Object.keys(data.audience).length > 0) {
+    let html = '';
+    for (const [campId, recs] of Object.entries(data.audience)) {
+      html += '<div class="card"><h3>' + esc(names[campId] || ('Campaign ' + campId)) + '</h3>';
+      recs.forEach(function(r) {
+        const isExpand = r.type === 'expand';
+        const icon = isExpand ? '&#9650;' : '&#9660;';
+        const color = isExpand ? 'var(--success)' : 'var(--danger)';
+        const bg = isExpand ? 'var(--success-bg)' : 'var(--danger-bg)';
+        html += '<div style="display:flex;gap:12px;padding:10px 0;border-bottom:1px solid var(--border);">';
+        html += '<div style="font-size:18px;color:' + color + ';">' + icon + '</div>';
+        html += '<div style="flex:1;">';
+        html += '<div style="font-weight:600;font-size:16px;">' + esc(r.target) + ' <span class="badge ' + (isExpand ? 'badge-success' : 'badge-danger') + '">' + esc(r.type) + '</span> <span class="badge badge-' + (r.priority === 'high' ? 'danger' : 'warning') + '">' + esc(r.priority) + '</span></div>';
+        html += '<div style="font-size:14px;color:var(--muted);margin-top:4px;">' + esc(r.rationale) + '</div>';
+        html += '<div style="font-size:15px;margin-top:4px;">Segment: ' + esc(r.segment) + ' | CTR: ' + r.metric_ctr + '% vs avg ' + r.benchmark_ctr + '%</div>';
+        html += '</div></div>';
+      });
+      html += '</div>';
+    }
+    document.getElementById('audienceContainer').innerHTML = html;
+  }
+
+  // A/B Tests
+  if (data.ab_tests && Object.keys(data.ab_tests).length > 0) {
+    let html = '';
+    for (const [campId, test] of Object.entries(data.ab_tests)) {
+      html += '<div class="card">';
+      html += '<div class="card-header"><h3>' + esc(names[campId] || ('Campaign ' + campId)) + '</h3>';
+      html += '<span class="badge ' + (test.significant ? 'badge-success' : 'badge-warning') + '">' + (test.significant ? 'Significant' : 'Not Significant') + '</span></div>';
+      html += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px;">';
+      html += '<div class="kpi-card"><div class="kpi-label">Winner</div><div class="kpi-value" style="font-size:16px;">' + esc(test.winner_name) + '</div></div>';
+      html += '<div class="kpi-card"><div class="kpi-label">Confidence</div><div class="kpi-value" style="font-size:18px;">' + test.confidence + '%</div></div>';
+      html += '<div class="kpi-card"><div class="kpi-label">Winner CTR</div><div class="kpi-value" style="font-size:18px;">' + test.winner_ctr + '%</div></div>';
+      html += '<div class="kpi-card"><div class="kpi-label">Lift</div><div class="kpi-value" style="font-size:18px;color:var(--success);">' + test.lift + '</div></div>';
+      html += '</div>';
+      if (test.rankings && test.rankings.length) {
+        html += '<div class="table-wrap"><table class="table"><thead><tr><th>Creative</th><th style="text-align:right">Impressions</th><th style="text-align:right">Clicks</th><th style="text-align:right">CTR</th></tr></thead><tbody>';
+        test.rankings.forEach(function(r, i) {
+          html += '<tr' + (i === 0 ? ' style="background:var(--success-bg);"' : '') + '>';
+          html += '<td style="font-weight:600;">' + (i === 0 ? '&#127942; ' : '') + esc(r.name) + '</td>';
+          html += '<td style="text-align:right">' + r.impressions.toLocaleString() + '</td>';
+          html += '<td style="text-align:right">' + r.clicks.toLocaleString() + '</td>';
+          html += '<td style="text-align:right">' + r.ctr + '%</td>';
+          html += '</tr>';
+        });
+        html += '</tbody></table></div>';
+      }
+      html += '</div>';
+    }
+    document.getElementById('abtestContainer').innerHTML = html;
+  }
+}
+
+// Ask the server to work the insights out again. This is a POST, so it only
+// works from this page (the CSRF token is added by the script in the page head).
 async function generateInsights(force) {
   const btn = document.getElementById('generateBtn');
   const loading = document.getElementById('loadingIndicator');
@@ -108,135 +222,33 @@ async function generateInsights(force) {
 
   var data = null;
   try {
-    var url = '/api/insights/{{ report_name }}';
-    var params = [];
-    if (force) params.push('force=1');
     var extra = document.getElementById('customPrompt').value.trim();
-    if (extra) params.push('prompt=' + encodeURIComponent(extra));
-    if (params.length) url += '?' + params.join('&');
-    const resp = await fetch(url);
+    const resp = await fetch('/api/insights/{{ report_name }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({force: !!force, prompt: extra})
+    });
     data = await resp.json();
-    var names = data.campaign_names || {};
-
-    // Say where the findings came from
-    var note = document.getElementById('sourceNote');
-    if (data.insights_source === 'rules') {
-      note.textContent = 'These findings come from fixed rules applied to your numbers, not from an AI model.' +
-        (extra ? ' The custom prompt is only used when an AI model is set up.' : '');
-      note.style.display = 'block';
-    } else if (data.insights_source === 'ai' && data.ai) {
-      note.textContent = 'Written by an AI model (' + data.ai.provider + '). Check the numbers before you share them.';
-      note.style.display = 'block';
-    } else {
-      note.style.display = 'none';
-    }
-
-    // Executive Summary
-    if (data.executive_summary) {
-      document.getElementById('summaryText').textContent = data.executive_summary;
-      document.getElementById('executiveSummary').style.display = 'block';
-    }
-
-    // Strategic Insights
-    if (data.insights && data.insights.length > 0) {
-      let html = '<div class="grid-2">';
-      data.insights.forEach(function(ins, i) {
-        const colors = ['#0A66C2', '#057A42', '#F5A623', '#8B5CF6', '#CC1C39'];
-        html += '<div class="card" style="border-left:3px solid ' + colors[i % 5] + ';">';
-        html += '<h3 style="color:' + colors[i % 5] + ';">' + esc(ins.title) + '</h3>';
-        html += '<p style="font-size:15px;margin:8px 0;line-height:1.6;">' + esc(ins.insight) + '</p>';
-        html += '<div style="background:var(--hover);border-radius:6px;padding:10px;font-size:15px;"><strong>Recommendation:</strong> ' + esc(ins.recommendation) + '</div>';
-        html += '</div>';
-      });
-      html += '</div>';
-      document.getElementById('insightsContainer').innerHTML = html;
-    }
-
-    // Budget Optimizer
-    if (data.budget && data.budget.length > 0) {
-      let html = '<div class="card"><h3>Budget Reallocation Suggestions</h3><div class="table-wrap"><table class="table"><thead><tr>';
-      html += '<th>Campaign</th><th>Score</th><th style="text-align:right">Current</th><th style="text-align:right">Suggested</th><th style="text-align:right">Change</th><th>Rationale</th></tr></thead><tbody>';
-      data.budget.forEach(function(b) {
-        const scoreClass = b.efficiency_score >= 60 ? 'score-high' : b.efficiency_score >= 30 ? 'score-mid' : 'score-low';
-        const changeColor = b.change > 0 ? 'var(--success)' : b.change < 0 ? 'var(--danger)' : 'var(--muted)';
-        html += '<tr>';
-        html += '<td style="font-weight:600;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(b.name) + '</td>';
-        html += '<td><div class="score ' + scoreClass + '">' + b.efficiency_score + '</div></td>';
-        html += '<td style="text-align:right">$' + b.current_spend.toLocaleString('en-US', {minimumFractionDigits:2}) + '</td>';
-        html += '<td style="text-align:right">$' + b.suggested_spend.toLocaleString('en-US', {minimumFractionDigits:2}) + '</td>';
-        html += '<td style="text-align:right;color:' + changeColor + ';font-weight:600;">' + b.change_pct + '</td>';
-        html += '<td style="font-size:14px;color:var(--muted);max-width:250px;">' + esc(b.rationale) + '</td>';
-        html += '</tr>';
-      });
-      html += '</tbody></table></div></div>';
-      document.getElementById('budgetContainer').innerHTML = html;
-    }
-
-    // Audience Recommendations
-    if (data.audience && Object.keys(data.audience).length > 0) {
-      let html = '';
-      for (const [campId, recs] of Object.entries(data.audience)) {
-        html += '<div class="card"><h3>' + esc(names[campId] || ('Campaign ' + campId)) + '</h3>';
-        recs.forEach(function(r) {
-          const isExpand = r.type === 'expand';
-          const icon = isExpand ? '&#9650;' : '&#9660;';
-          const color = isExpand ? 'var(--success)' : 'var(--danger)';
-          const bg = isExpand ? 'var(--success-bg)' : 'var(--danger-bg)';
-          html += '<div style="display:flex;gap:12px;padding:10px 0;border-bottom:1px solid var(--border);">';
-          html += '<div style="font-size:18px;color:' + color + ';">' + icon + '</div>';
-          html += '<div style="flex:1;">';
-          html += '<div style="font-weight:600;font-size:16px;">' + r.target + ' <span class="badge ' + (isExpand ? 'badge-success' : 'badge-danger') + '">' + r.type + '</span> <span class="badge badge-' + (r.priority === 'high' ? 'danger' : 'warning') + '">' + r.priority + '</span></div>';
-          html += '<div style="font-size:14px;color:var(--muted);margin-top:4px;">' + esc(r.rationale) + '</div>';
-          html += '<div style="font-size:15px;margin-top:4px;">Segment: ' + esc(r.segment) + ' | CTR: ' + r.metric_ctr + '% vs avg ' + r.benchmark_ctr + '%</div>';
-          html += '</div></div>';
-        });
-        html += '</div>';
-      }
-      document.getElementById('audienceContainer').innerHTML = html;
-    }
-
-    // A/B Tests
-    if (data.ab_tests && Object.keys(data.ab_tests).length > 0) {
-      let html = '';
-      for (const [campId, test] of Object.entries(data.ab_tests)) {
-        html += '<div class="card">';
-        html += '<div class="card-header"><h3>' + esc(names[campId] || ('Campaign ' + campId)) + '</h3>';
-        html += '<span class="badge ' + (test.significant ? 'badge-success' : 'badge-warning') + '">' + (test.significant ? 'Significant' : 'Not Significant') + '</span></div>';
-        html += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px;">';
-        html += '<div class="kpi-card"><div class="kpi-label">Winner</div><div class="kpi-value" style="font-size:16px;">' + esc(test.winner_name) + '</div></div>';
-        html += '<div class="kpi-card"><div class="kpi-label">Confidence</div><div class="kpi-value" style="font-size:18px;">' + test.confidence + '%</div></div>';
-        html += '<div class="kpi-card"><div class="kpi-label">Winner CTR</div><div class="kpi-value" style="font-size:18px;">' + test.winner_ctr + '%</div></div>';
-        html += '<div class="kpi-card"><div class="kpi-label">Lift</div><div class="kpi-value" style="font-size:18px;color:var(--success);">' + test.lift + '</div></div>';
-        html += '</div>';
-        if (test.rankings && test.rankings.length) {
-          html += '<div class="table-wrap"><table class="table"><thead><tr><th>Creative</th><th style="text-align:right">Impressions</th><th style="text-align:right">Clicks</th><th style="text-align:right">CTR</th></tr></thead><tbody>';
-          test.rankings.forEach(function(r, i) {
-            html += '<tr' + (i === 0 ? ' style="background:var(--success-bg);"' : '') + '>';
-            html += '<td style="font-weight:600;">' + (i === 0 ? '&#127942; ' : '') + esc(r.name) + '</td>';
-            html += '<td style="text-align:right">' + r.impressions.toLocaleString() + '</td>';
-            html += '<td style="text-align:right">' + r.clicks.toLocaleString() + '</td>';
-            html += '<td style="text-align:right">' + r.ctr + '%</td>';
-            html += '</tr>';
-          });
-          html += '</tbody></table></div>';
-        }
-        html += '</div>';
-      }
-      document.getElementById('abtestContainer').innerHTML = html;
-    }
-
+    if (!resp.ok) throw new Error(data.message || data.error || ('HTTP ' + resp.status));
+    renderInsights(data, extra);
   } catch(e) {
-    document.getElementById('insightsContainer').innerHTML = '<div class="alert alert-error">Failed to generate insights: ' + esc(e) + '</div>';
+    data = null;
+    if (typeof showToast === 'function') showToast(String(e.message || e), 'error');
+    else alert(String(e.message || e));
   }
 
   btn.disabled = false;
-  btn.textContent = {% if ai.enabled %}'Generate AI Insights'{% else %}'Generate Insights'{% endif %};
+  btn.textContent = 'Generate AI Insights';
   loading.style.display = 'none';
   document.getElementById('refreshBtn').style.display = 'inline-flex';
   if (data && data.cached_at) {
-    document.getElementById('cachedIndicator').textContent = '\u2713 Cached at ' + data.cached_at;
+    document.getElementById('cachedIndicator').textContent = 'Saved at ' + data.cached_at;
     document.getElementById('cachedIndicator').style.display = 'inline';
   }
 }
+
+// The page opens with what the server already has: stored insights, or the
+// findings worked out by fixed rules. No AI model is called to open the page.
+renderInsights({{ initial|tojson }}, '');
 </script>
 {% endblock %}

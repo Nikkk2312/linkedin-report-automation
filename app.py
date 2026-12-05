@@ -173,6 +173,13 @@ _shared_links = {}
 _state_lock = threading.Lock()
 _deck_lock = threading.Lock()
 
+# AI insights: at most one run per report per minute, and a few per minute in all.
+INSIGHT_GAP_SECONDS = 60
+INSIGHT_MAX_PER_MINUTE = 6
+_insight_runs = {}
+_insight_recent = []
+_insight_lock = threading.Lock()
+
 
 def _state_snapshot():
     return {
@@ -200,9 +207,11 @@ def _save_state():
 
 def _reset_state():
     """Forget everything kept in memory (used by tests)."""
-    for box in (_comments, _versions, _notes, _shared_links, _jobs, _insights_cache, _report_cache):
+    for box in (_comments, _versions, _notes, _shared_links, _jobs, _insights_cache, _report_cache,
+                _insight_runs):
         box.clear()
-    for box in (_account_profiles, _schedules, _alerts, _activity_log, _notifications, _undo_stack):
+    for box in (_account_profiles, _schedules, _alerts, _activity_log, _notifications, _undo_stack,
+                _insight_recent):
         del box[:]
     _favorites.clear()
 
@@ -1380,56 +1389,45 @@ def insights(report_name):
         return redirect(url_for('dashboard'))
 
     campaigns = data.get('campaigns', [])
-    try:
-        from src.ollama_insights import ai_status
-        ai = ai_status()
-    except Exception as exc:
-        ai = {'enabled': False, 'provider': None, 'notes': [],
-              'message': f'AI insights are off: {exc}'}
+    ai = _ai_status()
+    # The page opens with what is stored, or with the findings that need no AI model.
+    initial = _insights_cache.get(report_name)
+    if initial is None:
+        initial = _local_analysis(data)
+        initial['ai'] = ai
     return render_template('insights.html',
                            report_name=report_name,
                            campaigns=campaigns,
-                           agg=_aggregate_campaigns(campaigns), ai=ai)
+                           agg=_aggregate_campaigns(campaigns), ai=ai, initial=initial)
 
 
-@app.route('/api/insights/<report_name>')
-def api_generate_insights(report_name):
-    """Insights for a report: AI text when a model is set up, rule-based findings otherwise."""
-    force = request.args.get('force', '') == '1'
-    extra = request.args.get('prompt', '').strip()[:1000]
-    if not force and not extra and report_name in _insights_cache:
-        return jsonify(_insights_cache[report_name])
-
-    data = _get_report_data(report_name)
-    if not data:
-        return jsonify({'error': 'not found'}), 404
-
-    campaigns = data.get('campaigns', [])
-    result = {}
-
-    # Insights. With no AI model this still returns findings worked out by rules.
+def _ai_status():
+    """Which AI model is set up, in the shape the pages expect. Never raises."""
     try:
-        from src.ollama_insights import (
-            ai_status, generate_insights, generate_executive_summary, rule_based_insights)
-        status = ai_status()
-        found = generate_insights(campaigns, extra_instructions=extra) if status['enabled'] else []
-        if found:
-            result['insights_source'] = 'ai'
-        else:
-            found = rule_based_insights(campaigns)
-            result['insights_source'] = 'rules'
-        result['insights'] = found
-        result['executive_summary'] = generate_executive_summary(campaigns)
-        result['ai'] = status
-    except Exception as e:
-        logger.warning("Insights failed: %s", e)
-        result['insights'] = []
-        result['insights_source'] = 'none'
-        result['executive_summary'] = ''
-        result['ai'] = {'enabled': False, 'provider': None, 'notes': [],
-                        'message': f'Insights could not be worked out: {e}'}
+        from src.ollama_insights import ai_status
+        return ai_status()
+    except Exception as exc:
+        return {'enabled': False, 'provider': None, 'notes': [],
+                'message': f'AI insights are off: {exc}'}
 
-    # Budget optimization
+
+def _local_analysis(data):
+    """The parts of the insights page that need no AI model.
+
+    Findings from fixed rules, the budget suggestions, the audience
+    recommendations and the A/B checks. Everything is worked out on this
+    computer from the report file. No AI provider is called.
+    """
+    campaigns = data.get('campaigns', [])
+    result = {'insights': [], 'insights_source': 'none', 'executive_summary': ''}
+    try:
+        from src.ollama_insights import rule_based_insights, rule_based_summary
+        result['insights'] = rule_based_insights(campaigns)
+        result['insights_source'] = 'rules'
+        result['executive_summary'] = rule_based_summary(campaigns)
+    except Exception as e:
+        logger.warning("Rule-based insights failed: %s", e)
+
     try:
         from src.budget_optimizer import optimize_budget
         result['budget'] = optimize_budget(campaigns)
@@ -1437,7 +1435,6 @@ def api_generate_insights(report_name):
         logger.warning("Budget optimizer failed: %s", e)
         result['budget'] = []
 
-    # Audience recommendations
     try:
         from src.audience_recommender import generate_all_recommendations
         result['audience'] = generate_all_recommendations(data)
@@ -1445,7 +1442,6 @@ def api_generate_insights(report_name):
         logger.warning("Audience recommender failed: %s", e)
         result['audience'] = {}
 
-    # A/B test analysis
     try:
         from src.ab_test_analyzer import analyze_campaign_creatives
         ab_results = {}
@@ -1460,7 +1456,91 @@ def api_generate_insights(report_name):
 
     result['campaign_names'] = {str(c.get('id', '')): c.get('display_name') or c.get('name', '')
                                 for c in campaigns}
+    return result
+
+
+def _insight_wait(report_name, now=None):
+    """Seconds to wait before an AI model may be asked again. 0 means go ahead.
+
+    One run per report per minute, and INSIGHT_MAX_PER_MINUTE runs per minute
+    across all reports. A run that is let through is counted.
+    """
+    now = time.time() if now is None else now
+    with _insight_lock:
+        last = _insight_runs.get(report_name)
+        if last is not None and now - last < INSIGHT_GAP_SECONDS:
+            return int(INSIGHT_GAP_SECONDS - (now - last)) + 1
+        recent = [t for t in _insight_recent if now - t < 60]
+        _insight_recent[:] = recent
+        if len(recent) >= INSIGHT_MAX_PER_MINUTE:
+            return int(60 - (now - recent[0])) + 1
+        _insight_recent.append(now)
+        _insight_runs[report_name] = now
+        return 0
+
+
+@app.route('/api/insights/<report_name>', methods=['GET', 'POST'])
+def api_generate_insights(report_name):
+    """Insights for a report.
+
+    GET returns what is already stored and nothing else. It takes no prompt
+    and no force flag, and it never calls an AI model, so a link or an image
+    tag on another site cannot start a paid AI call.
+
+    POST works the insights out again. The JSON body may carry "prompt"
+    (extra instructions, cut at 1,000 characters) and "force" (ignore what is
+    stored). POST passes the cross-site and CSRF checks like every other
+    write, and AI runs are rate limited.
+    """
+    if request.method == 'GET':
+        stored = _insights_cache.get(report_name)
+        if stored is not None:
+            return jsonify(dict(stored, stored=True))
+        if _load_report(report_name) is None:
+            return jsonify({'error': 'not found'}), 404
+        return jsonify({'ok': True, 'stored': False, 'insights': [],
+                        'message': 'No insights are stored for this report yet. Open its '
+                                   'Insights page, or send a POST to this address.'})
+
+    body = _body()
+    force = body.get('force') in (True, 1, '1', 'true')
+    extra = str(body.get('prompt') or '').strip()[:1000]
+    if not force and not extra and report_name in _insights_cache:
+        return jsonify(dict(_insights_cache[report_name], stored=True))
+
+    data = _get_report_data(report_name)
+    if not data:
+        return jsonify({'error': 'not found'}), 404
+
+    campaigns = data.get('campaigns', [])
+    status = _ai_status()
+    if status.get('enabled'):
+        wait = _insight_wait(report_name)
+        if wait:
+            message = (f'The AI model was asked a moment ago. Try again in {wait} seconds.')
+            response = jsonify({'ok': False, 'error': 'rate_limited', 'message': message,
+                                'retry_after': wait})
+            response.status_code = 429
+            response.headers['Retry-After'] = str(wait)
+            return response
+
+    result = _local_analysis(data)
+    result['ai'] = status
+    if status.get('enabled'):
+        try:
+            from src.ollama_insights import generate_insights, generate_executive_summary
+            found = generate_insights(campaigns, extra_instructions=extra)
+            if found:
+                result['insights'] = found
+                result['insights_source'] = 'ai'
+            result['executive_summary'] = generate_executive_summary(campaigns)
+        except Exception as e:
+            logger.warning("AI insights failed: %s", e)
+            result['ai'] = {'enabled': False, 'provider': None, 'notes': [],
+                            'message': f'The AI model could not be reached: {e}'}
+
     result['cached_at'] = datetime.now().strftime('%d %b %Y, %I:%M %p')
+    result['stored'] = not extra
     if not extra:
         _insights_cache[report_name] = result
     _add_notification('Insights ready', f'Insights worked out for {report_name}', 'success')
@@ -1526,7 +1606,8 @@ def download_file(filename):
     if (path.suffix.lower() == '.pptx' and not path.is_file()
             and (OUTPUT_DIR / f'{path.stem}.json').is_file()):
         try:
-            _build_deck(path.stem)
+            # A download is a GET, so it must not call an AI model.
+            _build_deck(path.stem, include_ai=False)
         except Exception as exc:
             logger.exception('PowerPoint build failed')
             flash(f'The PowerPoint could not be built: {exc}', 'error')
@@ -1935,7 +2016,7 @@ def export_pdf(report_name):
     pdf_path = OUTPUT_DIR / f"{report_name}.pdf"
     result = ''
     try:
-        pptx_path = _build_deck(report_name)
+        pptx_path = _build_deck(report_name, include_ai=False)  # a GET never calls an AI model
         from src.pdf_exporter import export_pdf as gen_pdf
         result = gen_pdf(str(pptx_path), str(pdf_path))
     except Exception as e:

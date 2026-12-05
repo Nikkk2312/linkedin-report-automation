@@ -123,10 +123,12 @@
 <div class="card">
   <h3 style="margin-bottom:12px;">Quick Reference</h3>
   <div style="font-size:15px;line-height:1.8;">
-    <div><strong>Authentication:</strong> No auth required (local use). Set <code>WEBHOOK_API_KEY</code> in settings for external access.</div>
+    <div><strong>Login:</strong> None. The app is made for one person on one computer.</div>
+    <div><strong>Reading (GET):</strong> No extra headers. A GET never changes anything and never calls an AI model.</div>
+    <div><strong>Writing (POST, PUT, PATCH, DELETE):</strong> Two things are checked. The <code>Origin</code> header must name this app (for example <code>http://localhost:5000</code>), and the <code>X-CSRF-Token</code> header must carry the token from <code>/api/csrf-token</code>, sent with the session cookie from that same answer. The app's own pages do both for you. A deployed address goes in the <code>ALLOWED_HOSTS</code> setting.</div>
     <div><strong>Content Type:</strong> POST endpoints accept <code>application/json</code></div>
     <div><strong>Response Format:</strong> All API endpoints return JSON</div>
-    <div><strong>Rate Limits:</strong> None (local server)</div>
+    <div><strong>Rate Limits:</strong> AI insight runs only: one per report per minute</div>
   </div>
   <h3 style="margin:16px 0 8px;">Example Usage</h3>
   <pre style="background:var(--hover);padding:14px;border-radius:8px;font-size:14px;overflow-x:auto;border:1px solid var(--border);">
@@ -139,11 +141,21 @@ curl "http://localhost:5000/api/search?q=campaign"
 # Export trends as CSV
 curl http://localhost:5000/api/trends-csv -o trends.csv
 
-# Generate AI insights (cached)
+# Read the stored insights of a report (never calls an AI model)
 curl http://localhost:5000/api/insights/MY_REPORT
 
 # Get health scores
 curl http://localhost:5000/api/health-scores/MY_REPORT
+
+# A write from a script: get the token and keep the session cookie ...
+curl -s -c cookies.txt http://localhost:5000/api/csrf-token
+# ... then send both back, with an Origin header that names this app.
+# This one works the insights out again (an AI model is used when one is set up).
+curl -b cookies.txt -X POST http://localhost:5000/api/insights/MY_REPORT \
+  -H "Origin: http://localhost:5000" \
+  -H "X-CSRF-Token: PASTE_THE_TOKEN_HERE" \
+  -H "Content-Type: application/json" \
+  -d '{"force": true, "prompt": "Focus on cost per lead"}'
   </pre>
 </div>
 
