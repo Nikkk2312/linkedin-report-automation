@@ -395,7 +395,7 @@ GitHub Actions runs them on Linux, Windows and macOS, builds a deck from the sam
 - **The app has no login and is made for one person on one computer.** Do not put it on a public address unless demo mode is on.
 - **Schedules run only while the app is running.** There is no separate background worker.
 - **Google Sheets and Google Slides export are not wired into the dashboard.** The code is in `src/`, needs your own Google OAuth app, and runs from the n8n workflow and the scheduled-report script. It is not covered by tests.
-- **Docker, n8n and PDF export were not re-tested for version 2.1.0.** PDF export needs LibreOffice.
+- **Docker, n8n and PDF export were not re-tested for version 2.1.0.** PDF export needs LibreOffice. The n8n workflow (`workflow.json`) still sends the fixed LinkedIn API version `202503` in its code nodes. LinkedIn supports each monthly version for about a year, so change that value before you use the workflow.
 - **Benchmarks are rough 2026 averages**, not figures for your industry or region.
 - **Money is shown in US dollars** as LinkedIn reports it.
 
