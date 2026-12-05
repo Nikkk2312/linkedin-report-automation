@@ -3,6 +3,8 @@
 CLI entry point for generating LinkedIn Ad Campaign reports without n8n.
 
 Usage:
+    python run.py --demo                              (no LinkedIn account needed)
+    python run.py --input samples/sample_campaigns.csv
     python run.py --token YOUR_TOKEN --account-id 12345 --campaigns 123,456,789
     python run.py --env .env --campaigns all
     python run.py --env .env --campaigns active
@@ -74,12 +76,31 @@ def validate_inputs(args, token, account_id):
             logger.warning("Logo file not found: %s (will proceed without logo)", logo_check)
 
 
+def load_offline_data(args):
+    """Report data for a run with no LinkedIn account: the bundled sample or a file."""
+    from src.csv_import import report_from_upload
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    path = args.input or os.path.join(script_dir, 'samples', 'demo_report.json')
+    if not os.path.isfile(path):
+        logger.error("Input file not found: %s", path)
+        sys.exit(1)
+    with open(path, 'rb') as f:
+        raw = f.read()
+    try:
+        return report_from_upload(os.path.basename(path), raw)
+    except ValueError as e:
+        logger.error("Could not read %s: %s", path, e)
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Generate LinkedIn Ad Campaign Performance Report',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+  python run.py --demo
+  python run.py --input samples/sample_campaigns.csv --output output/my_report.pptx
   python run.py --token YOUR_TOKEN --account-id 12345 --campaigns 123,456,789
   python run.py --env .env --campaigns all
   python run.py --env .env --campaigns active
@@ -97,8 +118,17 @@ Examples:
     )
     parser.add_argument(
         '--campaigns',
-        required=True,
         help='Campaign IDs: comma-separated (123,456), "all", or "active"',
+    )
+    parser.add_argument(
+        '--demo',
+        action='store_true',
+        help='Build the deck from the bundled made-up sample data. No LinkedIn account needed',
+    )
+    parser.add_argument(
+        '--input',
+        metavar='FILE',
+        help='Build the deck from a CSV or JSON file instead of calling LinkedIn',
     )
     parser.add_argument(
         '--env',
@@ -141,12 +171,20 @@ Examples:
             logger.error("python-dotenv is required. Install with: pip install python-dotenv")
             sys.exit(1)
 
-    # Resolve credentials
-    token = args.token or os.environ.get('LINKEDIN_ACCESS_TOKEN', '')
-    account_id = args.account_id or os.environ.get('LINKEDIN_ACCOUNT_ID', '')
+    offline = bool(args.demo or args.input)
+    if not offline and not args.campaigns:
+        parser.error('--campaigns is needed unless you use --demo or --input')
 
-    # Validate all inputs
-    validate_inputs(args, token, account_id)
+    token = account_id = ''
+    if not offline:
+        # Resolve credentials
+        token = args.token or os.environ.get('LINKEDIN_ACCESS_TOKEN', '')
+        account_id = args.account_id or os.environ.get('LINKEDIN_ACCOUNT_ID', '')
+
+        # Validate all inputs
+        validate_inputs(args, token, account_id)
+    elif args.output:
+        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
     # Determine output paths
     timestamp = datetime.now().strftime('%d-%m-%Y_%H-%M-%S')
@@ -160,23 +198,28 @@ Examples:
 
     json_path = os.path.splitext(output_pptx)[0] + '.json'
 
-    # Import and initialize the LinkedIn client
-    from src.linkedin_client import LinkedInClient
-    client = LinkedInClient(access_token=token, account_id=account_id)
+    if offline:
+        data = load_offline_data(args)
+        logger.info("Using %s (%d campaigns). LinkedIn is not called.",
+                    args.input or 'the bundled sample data', len(data.get('campaigns', [])))
+    else:
+        # Import and initialize the LinkedIn client
+        from src.linkedin_client import LinkedInClient
+        client = LinkedInClient(access_token=token, account_id=account_id)
 
-    # Resolve campaign IDs
-    logger.info("Resolving campaigns: %s", args.campaigns)
-    campaign_ids = client.get_campaign_ids(args.campaigns)
-    if not campaign_ids:
-        logger.error("No campaigns found.")
-        sys.exit(1)
-    logger.info("Found %d campaigns: %s%s",
-                len(campaign_ids),
-                ', '.join(campaign_ids[:10]),
-                '...' if len(campaign_ids) > 10 else '')
+        # Resolve campaign IDs
+        logger.info("Resolving campaigns: %s", args.campaigns)
+        campaign_ids = client.get_campaign_ids(args.campaigns)
+        if not campaign_ids:
+            logger.error("No campaigns found.")
+            sys.exit(1)
+        logger.info("Found %d campaigns: %s%s",
+                    len(campaign_ids),
+                    ', '.join(campaign_ids[:10]),
+                    '...' if len(campaign_ids) > 10 else '')
 
-    # Fetch all campaign data
-    data = client.fetch_all_campaign_data(campaign_ids)
+        # Fetch all campaign data
+        data = client.fetch_all_campaign_data(campaign_ids)
 
     # Save JSON
     with open(json_path, 'w', encoding='utf-8') as f:

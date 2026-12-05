@@ -1,5 +1,5 @@
 #!/bin/bash
-# LinkedIn Report Automation — n8n Starter
+# LinkedIn Report Automation: n8n Starter
 # Reads configuration from .env file
 
 cd "$(dirname "$0")"

@@ -220,7 +220,7 @@ WIZARD_HTML = """<!DOCTYPE html>
           <div><label>SMTP Port</label><input type="text" name="EMAIL_SMTP_PORT" value="{EMAIL_SMTP_PORT}" placeholder="587"></div>
         </div>
         <div class="row">
-          <div><label>Sender Email</label><input type="email" name="EMAIL_SENDER" value="{EMAIL_SENDER}" placeholder="you@gmail.com"></div>
+          <div><label>Sender Email</label><input type="email" name="EMAIL_SENDER" value="{EMAIL_SENDER}" placeholder="you@example.com"></div>
           <div><label>App Password</label><input type="password" name="EMAIL_PASSWORD" value="{EMAIL_PASSWORD}" placeholder="xxxx xxxx xxxx xxxx"></div>
         </div>
       </div>

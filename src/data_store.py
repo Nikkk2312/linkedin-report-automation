@@ -266,14 +266,15 @@ class DataStore:
 
         conn = self._get_conn()
         try:
+            # The newest `limit` reports, then put back in date order.
             rows = conn.execute(
                 f"""SELECT report_date, {metric} as value
                     FROM reports
-                    ORDER BY id ASC
+                    ORDER BY id DESC
                     LIMIT ?""",
                 (limit,),
             ).fetchall()
-            return [{'date': r['report_date'], 'value': r['value']} for r in rows]
+            return [{'date': r['report_date'], 'value': r['value']} for r in reversed(rows)]
         finally:
             conn.close()
 

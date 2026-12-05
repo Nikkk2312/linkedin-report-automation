@@ -4,14 +4,38 @@ Mirrors the n8n workflow logic but implemented in Python using requests.
 """
 
 import logging
+import os
 import time
 import re
+from datetime import date
+
 import requests
 
 logger = logging.getLogger(__name__)
 
 
-# ─── CUSTOM EXCEPTIONS ───────────────────────────────────────────────────────
+def api_version(today=None):
+    """The value for the LinkedIn-Version header, as YYYYMM.
+
+    LinkedIn retires each monthly API version after about a year, so a fixed
+    value stops working. LINKEDIN_API_VERSION wins when it is set. Otherwise
+    the version from two months ago is used, which stays inside the
+    supported window as time passes.
+    """
+    configured = (os.environ.get('LINKEDIN_API_VERSION') or '').strip()
+    if re.fullmatch(r'\d{6}', configured):
+        return configured
+    today = today or date.today()
+    months = today.year * 12 + (today.month - 1) - 2
+    return f'{months // 12}{months % 12 + 1:02d}'
+
+
+def _legacy_analytics():
+    """True when LINKEDIN_LEGACY_ANALYTICS=true asks for the old /v2 analytics endpoint."""
+    return (os.environ.get('LINKEDIN_LEGACY_ANALYTICS') or '').strip().lower() in ('1', 'true', 'yes')
+
+
+# --- CUSTOM EXCEPTIONS -------------------------------------------------------
 
 class LinkedInAPIError(Exception):
     """Base exception for LinkedIn API errors."""
@@ -37,7 +61,7 @@ class LinkedInRateLimitError(LinkedInAPIError):
         self.retry_after = retry_after
 
 
-# ─── CONSTANTS ────────────────────────────────────────────────────────────────
+# --- CONSTANTS ----------------------------------------------------------------
 
 LINKEDIN_API_BASE = "https://api.linkedin.com"
 
@@ -81,7 +105,7 @@ FIELDS_BATCH5 = (
     "eventViewsOver15Seconds,eventViewsOver30Seconds,eventViewsOver2Minutes,"
     "costPerEventView"
 )
-MONTHLY_FIELDS = "impressions,clicks,costInUsd,totalEngagements"
+MONTHLY_FIELDS = "dateRange,impressions,clicks,costInUsd,totalEngagements"
 
 MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -99,16 +123,16 @@ EXTRA_PIVOTS = [
 ]
 
 SENIORITY_MAP = {
-    'urn:li:seniority:10': 'Owner',
+    'urn:li:seniority:1': 'Unpaid',
+    'urn:li:seniority:2': 'Training',
+    'urn:li:seniority:3': 'Entry',
+    'urn:li:seniority:4': 'Senior',
+    'urn:li:seniority:5': 'Manager',
+    'urn:li:seniority:6': 'Director',
+    'urn:li:seniority:7': 'VP',
+    'urn:li:seniority:8': 'CXO',
     'urn:li:seniority:9': 'Partner',
-    'urn:li:seniority:8': 'Owner',
-    'urn:li:seniority:7': 'Partner',
-    'urn:li:seniority:6': 'CXO',
-    'urn:li:seniority:5': 'VP',
-    'urn:li:seniority:4': 'Director',
-    'urn:li:seniority:3': 'Manager',
-    'urn:li:seniority:2': 'Senior',
-    'urn:li:seniority:1': 'Entry',
+    'urn:li:seniority:10': 'Owner',
 }
 
 CAMPAIGN_TYPE_MAP = {
@@ -458,7 +482,7 @@ class LinkedInClient:
     def _rest_headers(self):
         return {
             'Authorization': f'Bearer {self.access_token}',
-            'LinkedIn-Version': '202503',
+            'LinkedIn-Version': api_version(),
             'X-Restli-Protocol-Version': '2.0.0',
         }
 
@@ -468,6 +492,17 @@ class LinkedInClient:
             'Authorization': f'Bearer {self.access_token}',
             'X-Restli-Protocol-Version': '2.0.0',
         }
+
+    @property
+    def _analytics_base(self):
+        """Ad analytics endpoint. The versioned one, unless the legacy switch is on."""
+        if _legacy_analytics():
+            return f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2"
+        return f"{LINKEDIN_API_BASE}/rest/adAnalytics"
+
+    @property
+    def _analytics_headers(self):
+        return self._v2_headers if _legacy_analytics() else self._rest_headers
 
     def _api_get(self, url, headers, retries=None):
         if retries is None:
@@ -510,7 +545,7 @@ class LinkedInClient:
         if self.rate_limit_delay > 0:
             time.sleep(self.rate_limit_delay)
 
-    # ─── Campaign Listing ─────────────────────────────────────────────────
+    # --- Campaign Listing -------------------------------------------------
 
     def list_campaigns(self, status_filter=None):
         """Fetch all campaigns from the ad account.
@@ -544,7 +579,7 @@ class LinkedInClient:
         else:
             return [cid.strip() for cid in campaigns_arg.split(',') if cid.strip()]
 
-    # ─── Campaign Details ─────────────────────────────────────────────────
+    # --- Campaign Details -------------------------------------------------
 
     def get_campaign_detail(self, campaign_id):
         url = (
@@ -553,7 +588,7 @@ class LinkedInClient:
         )
         return self._api_get(url, self._rest_headers)
 
-    # ─── Analytics ────────────────────────────────────────────────────────
+    # --- Analytics --------------------------------------------------------
 
     def _build_date_range(self, start_dt, end_dt):
         return (
@@ -565,58 +600,58 @@ class LinkedInClient:
     def fetch_analytics_batch1(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CAMPAIGN&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})&fields={FIELDS_BATCH1}"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_analytics_batch2(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CAMPAIGN&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})&fields={FIELDS_BATCH2}"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_analytics_batch3(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CAMPAIGN&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})&fields={FIELDS_BATCH3}"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_analytics_batch4(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CAMPAIGN&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})&fields={FIELDS_BATCH4}"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_analytics_batch5(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CAMPAIGN&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})&fields={FIELDS_BATCH5}"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_extra_pivot_analytics(self, campaign_id, date_range, pivot):
         """Fetch analytics for non-demographic pivots like device type."""
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot={pivot}&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})"
             f"&fields=impressions,clicks,costInUsd,pivotValues&count=25"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def _parse_extra_pivot(self, data):
         """Parse extra pivot API response into a list of dicts."""
@@ -639,33 +674,33 @@ class LinkedInClient:
     def fetch_creative_analytics(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CREATIVE&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})"
             f"&fields=impressions,clicks,totalEngagements,pivotValues&count=25"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_monthly_trends(self, campaign_id, date_range):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot=CAMPAIGN&dateRange={date_range}&timeGranularity=MONTHLY"
             f"&campaigns=List({urn})&fields={MONTHLY_FIELDS}"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
     def fetch_demographics(self, campaign_id, date_range, pivot):
         urn = f"urn%3Ali%3AsponsoredCampaign%3A{campaign_id}"
         url = (
-            f"{LINKEDIN_API_BASE}/v2/adAnalyticsV2?q=analytics"
+            f"{self._analytics_base}?q=analytics"
             f"&pivot={pivot}&dateRange={date_range}&timeGranularity=ALL"
             f"&campaigns=List({urn})"
             f"&fields=impressions,clicks,pivotValues&count=25"
         )
-        return self._api_get(url, self._v2_headers)
+        return self._api_get(url, self._analytics_headers)
 
-    # ─── Creative Details + Images ────────────────────────────────────────
+    # --- Creative Details + Images ----------------------------------------
 
     def get_creative(self, creative_urn):
         encoded = requests.utils.quote(creative_urn, safe='')
@@ -693,7 +728,7 @@ class LinkedInClient:
                 return thumbnails[0].get('resolvedUrl')
         return None
 
-    # ─── Name Resolution (batch and individual) ──────────────────────────
+    # --- Name Resolution (batch and individual) --------------------------
 
     def batch_resolve_orgs(self, org_ids):
         result = {}
@@ -780,12 +815,18 @@ class LinkedInClient:
             return data.get('name', {}).get('localized', {}).get('en_US') or str(sen_id)
         return str(sen_id)
 
-    # ─── Full Data Fetch (mirrors n8n "Fetch All Campaign Data") ─────────
+    # --- Full Data Fetch (mirrors n8n "Fetch All Campaign Data") ---------
 
-    def fetch_all_campaign_data(self, campaign_ids, progress_callback=None):
+    def fetch_all_campaign_data(self, campaign_ids, progress_callback=None,
+                                start_date=None, end_date=None):
         """Fetch complete data for all campaigns, including analytics,
         demographics, creatives, and resolved names.
-        Returns dict with 'campaigns' and 'report_date' keys.
+
+        start_date and end_date (datetime.date) limit the reporting period.
+        With no start_date each campaign is read from its own start. With no
+        end_date the period runs up to today.
+
+        Returns dict with 'campaigns', 'report_date' and 'date_range' keys.
         """
         from datetime import datetime
 
@@ -826,8 +867,17 @@ class LinkedInClient:
             if nm and len(nm) < len(display_name) and len(nm) > 2:
                 display_name = nm
 
-            now = datetime.now()
-            dr = self._build_date_range(start_dt, now)
+            range_start = start_dt
+            range_end = datetime.now()
+            if start_date is not None:
+                wanted = datetime(start_date.year, start_date.month, start_date.day)
+                if wanted > range_start:
+                    range_start = wanted
+            if end_date is not None:
+                range_end = datetime(end_date.year, end_date.month, end_date.day)
+            if range_start > range_end:
+                range_start = range_end
+            dr = self._build_date_range(range_start, range_end)
 
             valid_campaigns.append({
                 'campId': str(cid),
@@ -837,6 +887,8 @@ class LinkedInClient:
                 'geoUrns': geo_urns,
                 'displayName': display_name,
                 'dr': dr,
+                'rangeStart': range_start,
+                'rangeEnd': range_end,
             })
             self._throttle()
 
@@ -914,8 +966,8 @@ class LinkedInClient:
                     month_idx = s['month'] - 1
                     year = s['year']
                 else:
-                    # Compute from start date + index
-                    camp_start = vc['startDt']
+                    # Compute from the start of the period + index
+                    camp_start = vc['rangeStart']
                     total_months = camp_start.month - 1 + idx
                     year = camp_start.year + total_months // 12
                     month_idx = total_months % 12
@@ -1058,7 +1110,7 @@ class LinkedInClient:
                 'video_midpoint': stats.get('videoMidpointCompletions'),
                 'video_third_quartile': stats.get('videoThirdQuartileCompletions'),
                 'full_screen_plays': stats.get('fullScreenPlays'),
-                'ctr': (clk / imp * 100) if clk and imp else None,
+                'ctr': ((clk or 0) / imp * 100) if imp else None,
                 'cpc': (cost_usd / clk) if cost_usd and clk else None,
                 'cpm': (cost_usd / imp * 1000) if cost_usd and imp else None,
                 'cost_per_engagement': (
@@ -1243,7 +1295,13 @@ class LinkedInClient:
         report_date = datetime.now().strftime('%d-%m-%Y')
         log(f"Done! {len(campaigns)} campaigns processed with resolved demographics.")
 
-        return {
+        result = {
             'campaigns': campaigns,
             'report_date': report_date,
         }
+        if valid_campaigns:
+            result['date_range'] = {
+                'start': min(vc['rangeStart'] for vc in valid_campaigns).strftime('%Y-%m-%d'),
+                'end': max(vc['rangeEnd'] for vc in valid_campaigns).strftime('%Y-%m-%d'),
+            }
+        return result

@@ -12,19 +12,21 @@
         <h3>Active Schedules</h3>
         <span class="badge badge-info">{{ schedules|length }} total</span>
       </div>
+      <p class="hint" style="margin-bottom:10px;">Schedules run while this app is running (it checks once a minute). They pull live data from LinkedIn, so they need a saved access token and account ID.{% if not has_credentials %} <strong>None is saved yet</strong>, so a schedule is skipped until you add them in <a href="{{ url_for('settings') }}">Settings</a>.{% endif %}</p>
       {% if schedules %}
       {% for s in schedules %}
       <div style="display:flex;align-items:center;gap:12px;padding:12px 0;{% if not loop.last %}border-bottom:1px solid var(--border);{% endif %}" id="schedule-{{ s.id }}">
         <div style="flex:1;">
           <div style="font-size:16px;font-weight:600;">{{ s.name }}</div>
           <div style="font-size:14px;color:var(--muted);">
-            {{ s.frequency|capitalize }} on {{ s.day|capitalize }} at {{ s.time }}
+            {{ s.frequency|capitalize }}{% if s.frequency != 'daily' %} on {{ s.day|capitalize }}{% endif %} at {{ s.time }}
             &middot; {{ s.campaigns }}
           </div>
           <div style="font-size:14px;color:var(--muted);margin-top:2px;">
             Created {{ s.created }}
             {% if s.last_run %} &middot; Last run: {{ s.last_run }}{% endif %}
           </div>
+          {% if s.last_status %}<div style="font-size:14px;color:var(--muted);margin-top:2px;">{{ s.last_status }}</div>{% endif %}
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
           <button class="btn btn-outline btn-sm" onclick="toggleSchedule('{{ s.id }}', this)">
@@ -90,7 +92,7 @@
         </div>
         <div class="form-group">
           <label>Email Recipients <span class="hint" style="display:inline;">(comma-separated)</span></label>
-          <input type="text" name="email_recipients" placeholder="team@company.com">
+          <input type="text" name="email_recipients" placeholder="team@example.com">
         </div>
         <div style="display:flex;gap:12px;margin-bottom:14px;">
           <label class="checkbox-label"><input type="checkbox" name="generate_html" checked> HTML Report</label>

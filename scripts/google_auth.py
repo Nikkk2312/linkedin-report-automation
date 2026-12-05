@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Google OAuth Setup — One-time authentication for Google Sheets integration.
+Google OAuth Setup: one-time authentication for Google Sheets integration.
 Run this script to authenticate with Google and save the token.
 
 Usage:

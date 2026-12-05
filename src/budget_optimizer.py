@@ -118,7 +118,7 @@ def optimize_budget(campaigns, total_budget=None):
     results = []
     for s in scored:
         c = s['campaign']
-        camp_name = c.get('display_name', c.get('name', f"Campaign {c.get('id', '?')}"))
+        camp_name = c.get('display_name') or c.get('name') or f"Campaign {c.get('id', '?')}"
         current_spend = c.get('cost_usd') or 0
 
         # Proportional allocation based on efficiency score
@@ -138,16 +138,16 @@ def optimize_budget(campaigns, total_budget=None):
             rationale = (
                 f"Efficiency score {s['score']}/100. "
                 f"Strong performance warrants increased investment. "
-                f"CTR: {c.get('ctr', 0):.2f}%, "
-                f"CPC: ${c.get('cpc', 0):.2f}."
+                f"CTR: {(c.get('ctr') or 0):.2f}%, "
+                f"CPC: ${(c.get('cpc') or 0):.2f}."
             )
         elif change < 0:
             rationale = (
                 f"Efficiency score {s['score']}/100. "
                 f"Below-average efficiency suggests reallocating budget "
                 f"to higher-performing campaigns. "
-                f"CTR: {c.get('ctr', 0):.2f}%, "
-                f"CPC: ${c.get('cpc', 0):.2f}."
+                f"CTR: {(c.get('ctr') or 0):.2f}%, "
+                f"CPC: ${(c.get('cpc') or 0):.2f}."
             )
         else:
             rationale = (

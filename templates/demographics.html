@@ -19,18 +19,18 @@
 <div class="tab-content {% if loop.first %}active{% endif %}" id="tab-{{ label|replace(' ','_') }}">
   <div class="grid-2">
     <div class="card">
-      <h3>{{ label }} — Impressions Distribution</h3>
+      <h3>{{ label }}: Impressions Distribution</h3>
       <canvas id="chart_{{ label|replace(' ','_') }}" height="300"></canvas>
     </div>
     <div class="card">
-      <h3>{{ label }} — CTR Performance</h3>
+      <h3>{{ label }}: CTR Performance</h3>
       <canvas id="ctr_{{ label|replace(' ','_') }}" height="300"></canvas>
     </div>
   </div>
 
   <div class="card">
     <div class="card-header">
-      <h3>{{ label }} — Detailed Breakdown</h3>
+      <h3>{{ label }}: Detailed Breakdown</h3>
       <div style="display:flex;gap:6px;">
         <button class="btn btn-ghost btn-sm" onclick="exportChart('chart_{{ label|replace(' ','_') }}','{{ label }}_impressions')" title="Download chart">&#128247;</button>
         <a href="/api/export-demographics-csv/{{ report_name }}/{{ key }}" class="btn btn-outline btn-sm">&#8595; CSV</a>

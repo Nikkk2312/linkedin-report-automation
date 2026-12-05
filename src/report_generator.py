@@ -39,15 +39,88 @@ from .formatters import (
 )
 
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Image formats PowerPoint can embed.
+_IMAGE_FORMATS = {'PNG', 'JPEG', 'GIF', 'BMP', 'TIFF'}
+
+
+def _remote_images_allowed():
+    """Creative images on the web are fetched unless REPORT_FETCH_IMAGES=false."""
+    return os.environ.get('REPORT_FETCH_IMAGES', 'true').strip().lower() != 'false'
+
+
 def download_image(url, timeout=10):
-    """Download an image and return BytesIO."""
+    """Load a creative image and return (BytesIO, width, height), or None.
+
+    ``url`` may be an http(s) address or a path inside the project folder
+    (the bundled sample uses ``samples/creatives/...``). Anything that is not
+    a picture PowerPoint can embed (an SVG, an HTML error page, a missing
+    file) gives None, so one bad image can never break the whole deck.
+    """
+    if not url or not isinstance(url, str):
+        return None
     try:
-        r = requests.get(url, timeout=timeout)
-        if r.status_code == 200:
-            return BytesIO(r.content)
+        if url.lower().startswith(('http://', 'https://')):
+            if not _remote_images_allowed():
+                return None
+            r = requests.get(url, timeout=timeout)
+            if r.status_code != 200:
+                return None
+            raw = r.content
+        else:
+            path = os.path.realpath(os.path.join(_PROJECT_ROOT, url))
+            root = os.path.realpath(_PROJECT_ROOT)
+            if os.path.commonpath([path, root]) != root or not os.path.isfile(path):
+                return None
+            with open(path, 'rb') as f:
+                raw = f.read()
+        from PIL import Image
+        with Image.open(BytesIO(raw)) as img:
+            if img.format not in _IMAGE_FORMATS:
+                return None
+            width, height = img.size
+        if not width or not height:
+            return None
+        return BytesIO(raw), width, height
     except Exception as e:
-        print(f"  Warning: Could not download image: {e}", file=sys.stderr)
+        print(f"  Warning: Could not load image: {e}", file=sys.stderr)
     return None
+
+
+def _add_fitted_picture(slide, image, left, top, box):
+    """Place a picture inside a square box, centred, keeping its shape."""
+    img_io, width, height = image
+    scale = min(box / width, box / height)
+    pic_w = int(width * scale)
+    pic_h = int(height * scale)
+    slide.shapes.add_picture(
+        img_io, left + (box - pic_w) // 2, top + (box - pic_h) // 2, pic_w, pic_h)
+
+
+def _add_creative_placeholder(slide, name, left, top, box):
+    """Grey card with the creative name, used when there is no image."""
+    card = slide.shapes.add_shape(1, left, top, box, box)
+    card.fill.solid()
+    card.fill.fore_color.rgb = CLR_LIGHT_GRAY
+    card.line.color.rgb = CLR_BORDER
+    card.line.width = Emu(12700)
+    tf = card.text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.CENTER
+    r = p.add_run()
+    r.text = str(name)[:80]
+    r.font.name = FONT_NAME
+    r.font.size = Pt(12)
+    r.font.color.rgb = CLR_DARK_GRAY
+    p2 = tf.add_paragraph()
+    p2.alignment = PP_ALIGN.CENTER
+    r2 = p2.add_run()
+    r2.text = 'No preview image'
+    r2.font.name = FONT_NAME
+    r2.font.size = FONT_SIZE_CAPTION
+    r2.font.color.rgb = CLR_SUBTLE_GRAY
 
 
 def _safe_float(val):
@@ -80,7 +153,9 @@ def _add_kpi_card(slide, left, top, width, height, value_text, label_text,
     rv = pv.add_run()
     rv.text = value_text
     rv.font.name = FONT_NAME
-    rv.font.size = Pt(28)
+    # Shrink long values so they stay inside the card.
+    fit = int(width / 12700 / (max(len(str(value_text)), 1) * 0.62))
+    rv.font.size = Pt(max(12, min(28, fit)))
     rv.font.bold = True
     rv.font.color.rgb = value_color
 
@@ -109,9 +184,9 @@ def _add_kpi_card(slide, left, top, width, height, value_text, label_text,
 
 
 def _add_slide_number(slide, slide_num, total_slides):
-    """Add 'Slide X of Y' text to the bottom-right corner of a slide."""
+    """Add 'Slide X of Y' in the bottom-right corner, below the accent bar."""
     tx = slide.shapes.add_textbox(
-        Emu(7200000), Emu(6400000), Emu(1800000), Emu(300000)
+        Emu(7200000), Emu(6585000), Emu(1800000), Emu(250000)
     )
     p = tx.text_frame.paragraphs[0]
     p.alignment = PP_ALIGN.RIGHT
@@ -122,11 +197,167 @@ def _add_slide_number(slide, slide_num, total_slides):
     r.font.color.rgb = CLR_SUBTLE_GRAY
 
 
+def _shorten(text, limit):
+    """Cut text to at most ``limit`` characters, ending with three dots."""
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    return text[:max(limit - 3, 1)].rstrip() + '...'
+
+
+def _pct(value):
+    """A percentage as text: two decimals when small, one when 10 or more."""
+    return f'{value:.1f}%' if abs(value) >= 10 else f'{value:.2f}%'
+
+
+def _camp_name(campaign):
+    return campaign.get('display_name') or campaign.get('name') or 'Unknown'
+
+
+def _format_period(date_range):
+    """'1 Jun 2026 to 30 Nov 2026' from {'start': 'YYYY-MM-DD', 'end': 'YYYY-MM-DD'}."""
+    if not isinstance(date_range, dict):
+        return ''
+    parts = []
+    for key in ('start', 'end'):
+        raw = str(date_range.get(key) or '')[:10]
+        try:
+            d = datetime.strptime(raw, '%Y-%m-%d')
+        except ValueError:
+            return ''
+        parts.append(f'{d.day} {d.strftime("%b %Y")}')
+    return f'{parts[0]} to {parts[1]}'
+
+
+def _add_note(slide, text, left, top, width, height=Emu(300000)):
+    """Small grey italic note."""
+    box = slide.shapes.add_textbox(left, top, width, height)
+    box.text_frame.word_wrap = True
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = text
+    run.font.name = FONT_NAME
+    run.font.size = FONT_SIZE_CAPTION
+    run.font.italic = True
+    run.font.color.rgb = CLR_SUBTLE_GRAY
+    return box
+
+
+def _add_side_stats(slide, stats, left=Emu(6500000), top=Emu(1100000),
+                    spacing=Emu(600000), width=Emu(2500000)):
+    """Label and value pairs stacked down the right side of a slide."""
+    for i, (label, value) in enumerate(stats):
+        y = top + i * spacing
+        tx_label = slide.shapes.add_textbox(left, y, width, Emu(200000))
+        r = tx_label.text_frame.paragraphs[0].add_run()
+        r.text = str(label)
+        r.font.name = FONT_NAME
+        r.font.size = Pt(10)
+        r.font.bold = True
+        r.font.color.rgb = CLR_SUBTLE_GRAY
+
+        tx_value = slide.shapes.add_textbox(left, y + Emu(200000), width, Emu(300000))
+        rv = tx_value.text_frame.paragraphs[0].add_run()
+        rv.text = str(value)
+        rv.font.name = FONT_NAME
+        rv.font.size = Pt(20)
+        rv.font.bold = True
+        rv.font.color.rgb = CLR_ACCENT_DARK
+
+
+FUNNEL_NOTE = 'Bar widths show the order of the steps, not the size of the numbers.'
+
+
+def _draw_funnel(slide, stages, left, top, width, height):
+    """Draw a funnel as stacked bars that get narrower step by step.
+
+    ``stages`` is a list of (label, value). The widths show the order of the
+    steps, not the size of the numbers, so a step with 200 results is as easy
+    to read as one with 200,000. Every bar after the first also says what
+    share of the step before it was kept.
+    """
+    stages = [(str(label), value or 0) for label, value in stages]
+    count = len(stages)
+    if not count:
+        return
+    gap = 80000
+    bar_h = min(int((height - gap * (count - 1)) / count), 950000)
+    min_w = int(width * 0.42)
+    step = int((width - min_w) / max(count - 1, 1))
+    for i, (label, value) in enumerate(stages):
+        bar_w = width - step * i
+        bar = slide.shapes.add_shape(
+            1, left + (width - bar_w) // 2, top + i * (bar_h + gap), bar_w, bar_h)
+        bar.fill.solid()
+        bar.fill.fore_color.rgb = CLR_LINKEDIN_BLUE if i % 2 == 0 else CLR_ACCENT_DARK
+        bar.line.fill.background()
+        tf = bar.text_frame
+        tf.word_wrap = True
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        para = tf.paragraphs[0]
+        para.alignment = PP_ALIGN.CENTER
+        run = para.add_run()
+        run.text = f'{label}: {format_number(value)}'
+        run.font.name = FONT_NAME
+        run.font.size = Pt(16)
+        run.font.bold = True
+        run.font.color.rgb = CLR_WHITE
+        previous_label, previous_value = stages[i - 1] if i else ('', 0)
+        if i and previous_value > 0:
+            para2 = tf.add_paragraph()
+            para2.alignment = PP_ALIGN.CENTER
+            run2 = para2.add_run()
+            run2.text = f'{_pct(value / previous_value * 100)} of {previous_label.lower()}'
+            run2.font.name = FONT_NAME
+            run2.font.size = Pt(11)
+            run2.font.color.rgb = CLR_WHITE
+    _add_note(slide, FUNNEL_NOTE, left, top + count * (bar_h + gap) + 40000, width)
+
+
+def _polish_charts(prs):
+    """Give big numbers on chart axes and labels a thousands separator."""
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if not getattr(shape, 'has_chart', False):
+                continue
+            chart = shape.chart
+            try:
+                plot = chart.plots[0]
+                biggest = max((v or 0) for s in plot.series for v in s.values)
+            except Exception:
+                continue
+            if biggest < 1000:
+                continue
+            try:
+                labels = chart.value_axis.tick_labels
+                labels.number_format = '#,##0'
+                labels.number_format_is_linked = False
+                if labels.font.size is None:
+                    labels.font.size = Pt(11)
+            except Exception:
+                continue  # pie charts have no value axis
+            try:
+                if plot.has_data_labels and plot.data_labels.number_format == 'General':
+                    plot.data_labels.number_format = '#,##0'
+                    plot.data_labels.number_format_is_linked = False
+            except Exception:
+                pass
+
+
+def _move_last_slides_to(prs, count, index):
+    """Move the last ``count`` slides of the deck so they start at ``index`` (0-based)."""
+    id_list = prs.slides._sldIdLst
+    tail = list(id_list)[-count:]
+    for element in tail:
+        id_list.remove(element)
+    for offset, element in enumerate(tail):
+        id_list.insert(index + offset, element)
+
+
 # --- SLIDE GENERATORS --------------------------------------------------------
 
 
-def create_title_slide(prs, report_date, logo_path):
-    """Slide 1: Professional title slide with blue band."""
+def create_title_slide(prs, report_date, logo_path, account_name='', date_range=None):
+    """Slide 1: title slide with a blue band, the report date, period and account."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     add_top_band(slide)
@@ -154,90 +385,77 @@ def create_title_slide(prs, report_date, logo_path):
 
     add_orange_accent(slide, Emu(457200), Emu(2980000))
 
-    txBox2 = slide.shapes.add_textbox(Emu(457200), Emu(3050000), Emu(8229600), Emu(731520))
+    lines = [(f'Report Date: {report_date}', Pt(20))]
+    period = _format_period(date_range)
+    if period:
+        lines.append((f'Period: {period}', Pt(16)))
+    if account_name:
+        lines.append((f'Account: {_shorten(account_name, 70)}', Pt(16)))
+
+    txBox2 = slide.shapes.add_textbox(Emu(457200), Emu(3050000), Emu(8229600), Emu(1400000))
     tf2 = txBox2.text_frame
     tf2.word_wrap = True
-    p2 = tf2.paragraphs[0]
-    p2.alignment = PP_ALIGN.LEFT
-    run2 = p2.add_run()
-    run2.text = f'Report Date: {report_date}'
-    run2.font.name = FONT_NAME
-    run2.font.size = Pt(20)
-    run2.font.color.rgb = CLR_SUBTLE_GRAY
+    for i, (text, size) in enumerate(lines):
+        p2 = tf2.paragraphs[0] if i == 0 else tf2.add_paragraph()
+        p2.alignment = PP_ALIGN.LEFT
+        p2.space_after = Pt(4)
+        run2 = p2.add_run()
+        run2.text = text
+        run2.font.name = FONT_NAME
+        run2.font.size = size
+        run2.font.color.rgb = CLR_SUBTLE_GRAY
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
-def create_table_of_contents_slide(prs, campaigns, logo_path):
-    """Table of Contents slide listing all report sections."""
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_slide_bg(slide)
-    add_heading(slide, 'Table of Contents')
-    add_top_line(slide)
+def create_table_of_contents_slide(prs, entries, logo_path, per_column=20):
+    """Table of contents with slide numbers.
 
-    txBox = slide.shapes.add_textbox(Emu(500000), Emu(900000), Emu(8100000), Emu(5000000))
-    tf = txBox.text_frame
-    tf.word_wrap = True
+    ``entries`` is a list of (title, slide_number, level). Level 1 rows are
+    campaign names and are shown indented. A long list flows into a second
+    column and then on to more slides, so it never runs off the page.
+    Returns the number of slides added.
+    """
+    per_slide = per_column * 2
+    pages = [entries[i:i + per_slide] for i in range(0, len(entries), per_slide)] or [[]]
+    for page_no, page in enumerate(pages, start=1):
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        add_slide_bg(slide)
+        title = 'Table of Contents'
+        if len(pages) > 1:
+            title += f' ({page_no}/{len(pages)})'
+        add_heading(slide, title)
+        add_top_line(slide)
 
-    sections = [
-        'Executive Summary',
-        'Key Insights',
-        'Campaign Overview',
-        'Impressions Comparison',
-        'Campaign Ranking',
-        'CTR Comparison',
-        'Engagement Breakdown',
-        'Cost & Efficiency Analysis',
-    ]
+        for col_no in range(2):
+            rows = page[col_no * per_column:(col_no + 1) * per_column]
+            if not rows:
+                continue
+            left = Emu(400000) + col_no * Emu(4250000)
+            shape = slide.shapes.add_table(
+                len(rows), 2, left, Emu(900000), Emu(4050000), Emu(250000) * len(rows))
+            table = shape.table
+            table.first_row = False
+            table.horz_banding = False
+            table.columns[0].width = Emu(3450000)
+            table.columns[1].width = Emu(600000)
+            for i, (text, number, level) in enumerate(rows):
+                name_cell, num_cell = table.cell(i, 0), table.cell(i, 1)
+                size = Pt(11) if level else Pt(12)
+                label = ('      ' if level else '') + _shorten(text, 40 if level else 44)
+                for cell in (name_cell, num_cell):
+                    set_cell_fill(cell, CLR_WHITE)
+                    cell.margin_top = Emu(18000)
+                    cell.margin_bottom = Emu(18000)
+                set_cell_text(name_cell, label, font_size=size, bold=not level,
+                              color=CLR_DARK_GRAY)
+                set_cell_text(num_cell, str(number), font_size=size,
+                              color=CLR_SUBTLE_GRAY, alignment=PP_ALIGN.RIGHT)
 
-    for i, section in enumerate(sections):
-        if i == 0:
-            p = tf.paragraphs[0]
-        else:
-            p = tf.add_paragraph()
-        p.space_after = Pt(4)
-        r = p.add_run()
-        r.text = f'  {section}'
-        r.font.name = FONT_NAME
-        r.font.size = Pt(13)
-        r.font.color.rgb = CLR_DARK_GRAY
-        r.font.bold = True
-
-    # Add per-campaign sections
-    p_header = tf.add_paragraph()
-    p_header.space_before = Pt(10)
-    p_header.space_after = Pt(4)
-    rh = p_header.add_run()
-    rh.text = '  Per-Campaign Deep Dives:'
-    rh.font.name = FONT_NAME
-    rh.font.size = Pt(13)
-    rh.font.bold = True
-    rh.font.color.rgb = CLR_LINKEDIN_BLUE
-
-    for camp in campaigns:
-        name = camp.get('display_name', camp.get('name', 'Unknown'))
-        p_camp = tf.add_paragraph()
-        p_camp.space_after = Pt(2)
-        rc = p_camp.add_run()
-        rc.text = f'      {name}'
-        rc.font.name = FONT_NAME
-        rc.font.size = Pt(12)
-        rc.font.color.rgb = CLR_DARK_GRAY
-
-    # Top Creatives + Thank You
-    for section in ['Top Creatives Across All Campaigns', 'Thank You']:
-        p_s = tf.add_paragraph()
-        p_s.space_after = Pt(4)
-        rs = p_s.add_run()
-        rs.text = f'  {section}'
-        rs.font.name = FONT_NAME
-        rs.font.size = Pt(13)
-        rs.font.color.rgb = CLR_DARK_GRAY
-        rs.font.bold = True
-
-    add_accent_bar(slide)
-    add_logo(slide, logo_path)
+        add_accent_bar(slide)
+        add_logo(slide, logo_path)
+    return len(pages)
 
 
 def create_executive_summary_slide(prs, campaigns, logo_path):
@@ -261,7 +479,7 @@ def create_executive_summary_slide(prs, campaigns, logo_path):
         ('Total Impressions', abbreviate_number(total_impressions), f'{len(campaigns)} campaigns'),
         ('Total Clicks', abbreviate_number(total_clicks), f'{active_count} active'),
         ('Overall CTR', f'{overall_ctr:.2f}%' if overall_ctr else 'NA', 'click-through rate'),
-        ('Total Engagements', abbreviate_number(total_engagements), 'likes, shares, comments'),
+        ('Total Engagements', abbreviate_number(total_engagements), 'clicks, reactions, shares'),
         ('Total Spend', format_currency(total_spend) if total_spend > 0 else 'NA', 'USD'),
     ]
 
@@ -283,7 +501,7 @@ def create_executive_summary_slide(prs, campaigns, logo_path):
     tf.word_wrap = True
     p = tf.paragraphs[0]
     r1 = p.add_run()
-    r1.text = 'Top Performer:  '
+    r1.text = 'Top Performer (most impressions):  '
     r1.font.name = FONT_NAME
     r1.font.size = Pt(13)
     r1.font.bold = True
@@ -379,6 +597,33 @@ def create_executive_summary_slide(prs, campaigns, logo_path):
     add_logo(slide, logo_path)
 
 
+_MONTH_ORDER = {m: i for i, m in enumerate(
+    ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'])}
+
+
+def _month_key(label):
+    """Sort key for labels like 'Nov 2026' or 'Q4 2026'. Unknown labels sort first."""
+    from src.metrics import month_sort_key
+    return month_sort_key(label)
+
+
+def _monthly_totals(campaigns):
+    """Monthly figures added up across campaigns, oldest month first.
+
+    Returns [(label, {'impressions', 'clicks', 'cost', 'engagements'}), ...].
+    """
+    totals = {}
+    for camp in campaigns:
+        for m in camp.get('monthly_trends') or []:
+            label = m.get('month') or 'Unknown'
+            slot = totals.setdefault(label, {'impressions': 0, 'clicks': 0, 'cost': 0.0, 'engagements': 0})
+            slot['impressions'] += m.get('impressions') or 0
+            slot['clicks'] += m.get('clicks') or 0
+            slot['cost'] += _safe_float(m.get('cost')) or 0
+            slot['engagements'] += m.get('engagements') or 0
+    return sorted(totals.items(), key=lambda kv: _month_key(kv[0]))
+
+
 def create_key_insights_slide(prs, campaigns, logo_path):
     """Key Insights slide with auto-generated data-driven observations."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
@@ -409,7 +654,7 @@ def create_key_insights_slide(prs, campaigns, logo_path):
         above_below = 'above' if diff >= 0 else 'below'
         insights.append((
             f'{best_name} has the highest CTR at {best[1]:.2f}%, '
-            f'{abs(diff):.2f}% {above_below} the benchmark',
+            f'{abs(diff):.2f} points {above_below} its {benchmark:.2f}% benchmark',
             diff >= 0
         ))
 
@@ -437,7 +682,9 @@ def create_key_insights_slide(prs, campaigns, logo_path):
     if video_campaigns:
         total_views = sum(c.get('video_views') or 0 for c in video_campaigns)
         total_completions = sum(c.get('video_completions') or 0 for c in video_campaigns)
-        if total_views > 0:
+        # Only when completion counts were supplied. A source with view counts
+        # alone (a CSV import, for example) must not be reported as 0.0%.
+        if total_views > 0 and total_completions > 0:
             avg_completion = total_completions / total_views * 100
             insights.append((
                 f'Video completion rate averages {avg_completion:.1f}% across video campaigns',
@@ -454,20 +701,19 @@ def create_key_insights_slide(prs, campaigns, logo_path):
             eng_rate >= industry_avg
         ))
 
-    # 6. Month-over-month trends (aggregate from first campaign with trends)
-    for c in campaigns:
-        trends = c.get('monthly_trends', [])
-        if len(trends) >= 2:
-            last_imp = trends[-1].get('impressions', 0)
-            prev_imp = trends[-2].get('impressions', 0)
-            if prev_imp > 0:
-                change = (last_imp - prev_imp) / prev_imp * 100
-                direction = 'grew' if change >= 0 else 'declined'
-                insights.append((
-                    f'Month-over-month impressions {direction} by {abs(change):.1f}%',
-                    change >= 0
-                ))
-            break
+    # 6. Month-over-month impressions, added up across all campaigns
+    months = _monthly_totals(campaigns)
+    if len(months) >= 2:
+        prev_label, prev_vals = months[-2]
+        last_label, last_vals = months[-1]
+        if prev_vals['impressions'] > 0:
+            change = (last_vals['impressions'] - prev_vals['impressions']) / prev_vals['impressions'] * 100
+            direction = 'grew' if change >= 0 else 'declined'
+            insights.append((
+                f'Impressions {direction} by {abs(change):.1f}% from {prev_label} to {last_label} '
+                f'(all campaigns)',
+                change >= 0
+            ))
 
     # Render insights (max 6)
     insights = insights[:6]
@@ -505,13 +751,25 @@ def create_key_insights_slide(prs, campaigns, logo_path):
 
 
 def create_overall_metrics_slide(prs, campaigns, logo_path):
-    """Campaign overview table with spend data."""
+    """Campaign overview table. Twelve campaigns per slide, as many slides as needed."""
+    per_slide = 12
+    pages = [campaigns[i:i + per_slide] for i in range(0, len(campaigns), per_slide)] or [[]]
+    for page_no, page in enumerate(pages, start=1):
+        title = 'Campaign Overview'
+        if len(pages) > 1:
+            title += f' ({page_no}/{len(pages)})'
+        _campaign_overview_page(prs, page, campaigns, logo_path, title)
+
+
+def _campaign_overview_page(prs, campaigns, all_campaigns, logo_path, title):
+    """One page of the campaign overview table."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Campaign Overview')
+    add_heading(slide, title)
     add_top_line(slide)
 
-    has_spend = any(_safe_float(c.get('cost_usd')) for c in campaigns)
+    has_spend = any(_safe_float(c.get('cost_usd')) for c in all_campaigns)
+    use_heatmap = len(all_campaigns) >= 2
 
     if has_spend:
         headers = ['Campaign Name', 'Type', 'Geo', 'Status',
@@ -527,7 +785,7 @@ def create_overall_metrics_slide(prs, campaigns, logo_path):
     rows = len(campaigns) + 1
     cols = len(headers)
     row_height = Emu(400000)
-    table_height = min(row_height * rows, Emu(5200000))
+    table_height = row_height * rows
 
     table_shape = slide.shapes.add_table(
         rows, cols, Emu(151532), Emu(900000), Emu(8840936), table_height
@@ -552,11 +810,11 @@ def create_overall_metrics_slide(prs, campaigns, logo_path):
         is_na = status in ('DRAFT', 'Yet to go Live') or impressions is None
 
         ctr_val = calc_ctr_value(impressions, clicks) if not is_na else None
-        ctr_text = f'{ctr_val:.2f}%' if ctr_val else 'NA'
+        ctr_text = f'{ctr_val:.2f}%' if ctr_val is not None else 'NA'
         camp_type = camp.get('campaign_type', 'Engagement')
         benchmark = CTR_BENCHMARKS.get(camp_type, CTR_BENCHMARKS['default'])
         ctr_color = CLR_BLACK
-        if ctr_val is not None:
+        if ctr_val is not None and not use_heatmap:
             ctr_color = CLR_SUCCESS_GREEN if ctr_val >= benchmark else CLR_DANGER_RED
 
         status_display = 'Active' if status == 'ACTIVE' else status.replace('_', ' ').title()
@@ -601,27 +859,37 @@ def create_overall_metrics_slide(prs, campaigns, logo_path):
                          alignment=PP_ALIGN.CENTER if j > 0 else PP_ALIGN.LEFT)
             set_cell_border(cell)
 
-    # Apply heatmap gradient to numeric columns (impressions, clicks, CTR)
-    if len(campaigns) >= 2:
+    # Soft heatmap on impressions, clicks and CTR. Each column is scaled on
+    # its own, across every campaign in the report (not just this page).
+    if use_heatmap:
         if has_spend:
             heatmap_cols = {4: 'impressions', 5: 'clicks', 6: 'ctr'}
         else:
             heatmap_cols = {5: 'impressions', 6: 'clicks', 7: 'ctr'}
-        for col_idx, metric in heatmap_cols.items():
-            values = []
-            for camp in campaigns:
-                if metric == 'ctr':
-                    v = calc_ctr_value(camp.get('impressions'), camp.get('clicks')) or 0
-                else:
-                    v = camp.get(metric) or 0
-                values.append(v)
-            min_v = min(values) if values else 0
-            max_v = max(values) if values else 0
-            if max_v > min_v:
-                for i, v in enumerate(values):
-                    cell = table.cell(i + 1, col_idx)
-                    set_cell_fill(cell, _heatmap_color(v, min_v, max_v))
 
+        def _metric(camp, metric):
+            if metric == 'ctr':
+                return calc_ctr_value(camp.get('impressions'), camp.get('clicks')) or 0
+            return camp.get(metric) or 0
+
+        for col_idx, metric in heatmap_cols.items():
+            all_values = [_metric(camp, metric) for camp in all_campaigns]
+            min_v, max_v = min(all_values), max(all_values)
+            if max_v > min_v:
+                for i, camp in enumerate(campaigns):
+                    cell = table.cell(i + 1, col_idx)
+                    set_cell_fill(cell, _heatmap_color(_metric(camp, metric), min_v, max_v))
+
+        note = slide.shapes.add_textbox(
+            Emu(151532), Emu(900000) + row_height * rows + Emu(60000), Emu(8840936), Emu(250000))
+        rn = note.text_frame.paragraphs[0].add_run()
+        rn.text = 'Shading: green is the highest value in the column, red is the lowest.'
+        rn.font.name = FONT_NAME
+        rn.font.size = FONT_SIZE_CAPTION
+        rn.font.italic = True
+        rn.font.color.rgb = CLR_SUBTLE_GRAY
+
+    add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
@@ -808,11 +1076,16 @@ def create_engagement_breakdown_slide(prs, campaigns, logo_path):
     total_follows = sum(c.get('follows') or 0 for c in campaigns)
     total_other = sum(c.get('other_engagements') or 0 for c in campaigns)
 
+    total_clicks = sum(c.get('clicks') or 0 for c in campaigns)
+    reported_total = sum(c.get('engagements') or 0 for c in campaigns)
+    # LinkedIn counts a like as one kind of reaction, so show one or the other.
+    reaction_row = (('Reactions (incl. likes)', total_reactions) if total_reactions
+                    else ('Likes', total_likes))
     engagement_items = [
-        ('Likes', total_likes),
+        ('Clicks', total_clicks),
+        reaction_row,
         ('Comments', total_comments),
         ('Shares', total_shares),
-        ('Reactions', total_reactions),
         ('Follows', total_follows),
         ('Other', total_other),
     ]
@@ -878,6 +1151,22 @@ def create_engagement_breakdown_slide(prs, campaigns, logo_path):
                      alignment=PP_ALIGN.CENTER if j > 0 else PP_ALIGN.LEFT)
         set_cell_border(cell)
 
+    # Say so when the rows do not add up to LinkedIn's own total.
+    if reported_total and reported_total != total_all:
+        note = slide.shapes.add_textbox(
+            Emu(5000000), Emu(900000) + Emu(300000) * rows + Emu(120000),
+            Emu(3800000), Emu(600000))
+        note.text_frame.word_wrap = True
+        rn = note.text_frame.paragraphs[0].add_run()
+        rn.text = (f'LinkedIn reports {format_number(reported_total)} total engagements. '
+                   'The rows can add up to a little more or less, because LinkedIn '
+                   'groups some interactions differently.')
+        rn.font.name = FONT_NAME
+        rn.font.size = FONT_SIZE_CAPTION
+        rn.font.italic = True
+        rn.font.color.rgb = CLR_SUBTLE_GRAY
+
+    add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
@@ -979,7 +1268,7 @@ def create_performance_dashboard_slide(prs, campaign, logo_path):
     """Per-campaign performance dashboard with 8 KPI cards."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Performance Dashboard')
+    add_heading(slide, f'Performance Dashboard: {_camp_name(campaign)}')
     add_top_line(slide)
 
     imp = campaign.get('impressions')
@@ -1052,7 +1341,7 @@ def create_general_metrics_slide(prs, campaign, sheet_url, logo_path):
     """General metrics table for a campaign + demographics link."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'General Metrics')
+    add_heading(slide, f'General Metrics: {_camp_name(campaign)}')
     add_top_line(slide)
 
     impressions = campaign.get('impressions')
@@ -1114,32 +1403,6 @@ def create_general_metrics_slide(prs, campaign, sheet_url, logo_path):
         set_cell_border(cell_param)
         set_cell_border(cell_value)
 
-    # Apply heatmap gradient to numeric metric cells
-    heatmap_params = {'Impressions', 'Clicks', 'Total Engagements', 'Avg. CTR'}
-    numeric_rows = []
-    for i, (param, value) in enumerate(metrics):
-        if param in heatmap_params:
-            if param == 'Avg. CTR':
-                num_val = calc_ctr_value(impressions, clicks) or 0
-            elif param == 'Impressions':
-                num_val = impressions or 0
-            elif param == 'Clicks':
-                num_val = clicks or 0
-            elif param == 'Total Engagements':
-                num_val = engagements or 0
-            else:
-                num_val = 0
-            numeric_rows.append((i + 1, num_val))
-    if numeric_rows:
-        vals = [v for _, v in numeric_rows]
-        min_v = min(vals)
-        max_v = max(vals)
-        # Only apply if there is variance (useful when viewed across context)
-        if max_v > min_v:
-            for row_idx, v in numeric_rows:
-                cell_value = table.cell(row_idx, 1)
-                set_cell_fill(cell_value, _heatmap_color(v, min_v, max_v))
-
     # Demographics link
     if sheet_url:
         link_top = Emu(1000000 + 320000 * rows + 200000)
@@ -1155,6 +1418,7 @@ def create_general_metrics_slide(prs, campaign, sheet_url, logo_path):
         run2.font.underline = True
         add_hyperlink(slide, run2, sheet_url)
 
+    add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
@@ -1162,7 +1426,7 @@ def create_engagement_detail_slide(prs, campaign, logo_path):
     """Per-campaign engagement breakdown table."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Engagement Details')
+    add_heading(slide, f'Engagement Details: {_camp_name(campaign)}')
     add_top_line(slide)
 
     items = [
@@ -1219,7 +1483,7 @@ def create_video_performance_slide(prs, campaign, logo_path):
     """Video metrics slide -- only if campaign has video data."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Video Performance')
+    add_heading(slide, f'Video Performance: {_camp_name(campaign)}')
     add_top_line(slide)
 
     views = campaign.get('video_views') or 0
@@ -1237,33 +1501,49 @@ def create_video_performance_slide(prs, campaign, logo_path):
         ('Completed', completions),
     ]
 
-    chart_data = CategoryChartData()
-    chart_data.categories = [item[0] for item in funnel_items]
-    chart_data.add_series('Video Funnel', [item[1] for item in funnel_items])
+    # Watch depth (quartiles and completions) is only known when the data
+    # source supplied it. View counts alone do not make a funnel.
+    has_depth = (q1 + mid + q3 + completions) > 0
 
-    chart_frame = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Emu(400000), Emu(850000), Emu(5500000), Emu(4500000),
-        chart_data
-    )
-    chart = chart_frame.chart
-    chart.has_legend = False
-    plot = chart.plots[0]
-    plot.gap_width = 60
-    series = plot.series[0]
-    series.format.fill.solid()
-    series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
-    plot.has_data_labels = True
-    plot.data_labels.show_value = True
-    plot.data_labels.font.size = FONT_SIZE_CAPTION
+    if has_depth:
+        chart_data = CategoryChartData()
+        chart_data.categories = [item[0] for item in funnel_items]
+        chart_data.add_series('Video Funnel', [item[1] for item in funnel_items])
+
+        chart_frame = slide.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED,
+            Emu(400000), Emu(850000), Emu(5500000), Emu(4500000),
+            chart_data
+        )
+        chart = chart_frame.chart
+        chart.has_legend = False
+        plot = chart.plots[0]
+        plot.gap_width = 60
+        series = plot.series[0]
+        series.format.fill.solid()
+        series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
+        plot.has_data_labels = True
+        plot.data_labels.show_value = True
+        plot.data_labels.font.size = FONT_SIZE_CAPTION
+    else:
+        note = slide.shapes.add_textbox(Emu(500000), Emu(1700000), Emu(5200000), Emu(1200000))
+        note.text_frame.word_wrap = True
+        pn = note.text_frame.paragraphs[0]
+        rn = pn.add_run()
+        rn.text = ('This data has view counts only. How far people watched '
+                   '(25%, 50%, 75% and complete) was not supplied, so the '
+                   'watch-depth chart is left out.')
+        rn.font.name = FONT_NAME
+        rn.font.size = Pt(14)
+        rn.font.color.rgb = CLR_SUBTLE_GRAY
 
     # Stats on the right
     completion_rate = (completions / views * 100) if views > 0 else 0
     stats = [
         ('Total Views', format_number(views)),
-        ('Completions', format_number(completions)),
-        ('Completion Rate', f'{completion_rate:.1f}%'),
-        ('Full Screen Plays', format_number(full_screen)),
+        ('Completions', format_number(completions) if has_depth else 'Not reported'),
+        ('Completion Rate', f'{completion_rate:.1f}%' if has_depth else 'Not reported'),
+        ('Full Screen Plays', format_number(full_screen) if (has_depth or full_screen) else 'Not reported'),
     ]
 
     stats_top = Emu(1000000)
@@ -1291,45 +1571,57 @@ def create_video_performance_slide(prs, campaign, logo_path):
 
 
 def create_monthly_trends_slide(prs, campaign, logo_path):
-    """Monthly trends line chart for a campaign."""
+    """Monthly trends for a campaign: impressions and clicks, each on its own chart.
+
+    The two are drawn separately because clicks are far smaller than
+    impressions and would sit flat on the bottom of a shared axis.
+    """
     trends = campaign.get('monthly_trends', [])
     if not trends or len(trends) < 2:
         return
 
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Monthly Trends')
+    add_heading(slide, f'Monthly Trends: {_camp_name(campaign)}')
     add_top_line(slide)
 
-    chart_data = CategoryChartData()
-    chart_data.categories = [t['month'] for t in trends]
-    chart_data.add_series('Impressions', [t.get('impressions', 0) for t in trends])
-    chart_data.add_series('Clicks', [t.get('clicks', 0) for t in trends])
+    months = [str(t.get('month') or '') for t in trends]
+    panels = [
+        ('Impressions by month', [t.get('impressions') or 0 for t in trends], CLR_LINKEDIN_BLUE),
+        ('Clicks by month', [t.get('clicks') or 0 for t in trends], CLR_ORANGE),
+    ]
+    for i, (title, values, colour) in enumerate(panels):
+        chart_data = CategoryChartData()
+        chart_data.categories = months
+        chart_data.add_series(title, values)
+        chart_frame = slide.shapes.add_chart(
+            XL_CHART_TYPE.LINE_MARKERS,
+            Emu(300000) + i * Emu(4300000), Emu(850000), Emu(4200000), Emu(3900000),
+            chart_data
+        )
+        chart = chart_frame.chart
+        chart.has_legend = False
+        chart.has_title = True
+        chart.chart_title.text_frame.text = title
+        title_run = chart.chart_title.text_frame.paragraphs[0].runs[0]
+        title_run.font.size = Pt(12)
+        title_run.font.bold = True
+        title_run.font.name = FONT_NAME
+        series = chart.series[0]
+        series.smooth = False
+        series.format.line.color.rgb = colour
+        series.format.line.width = Emu(25400)
+        chart.value_axis.minimum_scale = 0
+        chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
+        chart.value_axis.tick_labels.font.size = FONT_SIZE_CAPTION
+        chart.value_axis.tick_labels.number_format = '#,##0'
+        chart.value_axis.tick_labels.number_format_is_linked = False
+        chart.category_axis.tick_labels.font.size = FONT_SIZE_CAPTION
 
-    chart_frame = slide.shapes.add_chart(
-        XL_CHART_TYPE.LINE_MARKERS,
-        Emu(400000), Emu(850000), Emu(8200000), Emu(4000000),
-        chart_data
-    )
-    chart = chart_frame.chart
-    chart.has_legend = True
-    chart.legend.include_in_layout = False
-    chart.legend.font.size = FONT_SIZE_SMALL
-
-    series_imp = chart.series[0]
-    series_imp.format.line.color.rgb = CLR_LINKEDIN_BLUE
-    series_imp.format.line.width = Emu(25400)
-    series_clk = chart.series[1]
-    series_clk.format.line.color.rgb = CLR_ORANGE
-    series_clk.format.line.width = Emu(25400)
-
-    chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
-    chart.category_axis.tick_labels.font.size = FONT_SIZE_CAPTION
-
-    # Monthly spend trend below chart
-    has_cost = any(t.get('cost', 0) > 0 for t in trends)
+    # Monthly spend below the charts (the latest 12 months at most)
+    has_cost = any((t.get('cost') or 0) > 0 for t in trends)
     if has_cost:
-        txSpend = slide.shapes.add_textbox(Emu(400000), Emu(5100000), Emu(8200000), Emu(400000))
+        txSpend = slide.shapes.add_textbox(Emu(400000), Emu(4900000), Emu(8200000), Emu(500000))
         tf = txSpend.text_frame
         tf.word_wrap = True
         p = tf.paragraphs[0]
@@ -1340,44 +1632,45 @@ def create_monthly_trends_slide(prs, campaign, logo_path):
         r1.font.bold = True
         r1.font.color.rgb = CLR_DARK_GRAY
 
-        spend_parts = [f'{t["month"]}: {format_currency(t.get("cost", 0))}' for t in trends]
+        spend_parts = [f'{t.get("month", "")}: {format_currency(t.get("cost") or 0)}'
+                       for t in trends[-12:]]
         r2 = p.add_run()
         r2.text = '   |   '.join(spend_parts)
         r2.font.name = FONT_NAME
         r2.font.size = Pt(9)
         r2.font.color.rgb = CLR_SUBTLE_GRAY
 
-    # Best and worst month note
-    imp_by_month = [(t.get('month', ''), t.get('impressions', 0)) for t in trends]
-    if imp_by_month:
-        best_month = max(imp_by_month, key=lambda x: x[1])
-        worst_month = min(imp_by_month, key=lambda x: x[1])
-        note_top = Emu(5500000) if has_cost else Emu(5100000)
-        txNote = slide.shapes.add_textbox(Emu(400000), note_top, Emu(8200000), Emu(400000))
-        tf_note = txNote.text_frame
-        tf_note.word_wrap = True
-        p_note = tf_note.paragraphs[0]
+    # Highest and lowest month by impressions
+    imp_by_month = [(t.get('month', ''), t.get('impressions') or 0) for t in trends]
+    best_month = max(imp_by_month, key=lambda x: x[1])
+    worst_month = min(imp_by_month, key=lambda x: x[1])
+    note_top = Emu(5500000) if has_cost else Emu(4900000)
+    txNote = slide.shapes.add_textbox(Emu(400000), note_top, Emu(8200000), Emu(400000))
+    tf_note = txNote.text_frame
+    tf_note.word_wrap = True
+    p_note = tf_note.paragraphs[0]
 
-        r_best = p_note.add_run()
-        r_best.text = f'Best month: {best_month[0]} ({format_number(best_month[1])} impressions)'
-        r_best.font.name = FONT_NAME
-        r_best.font.size = Pt(10)
-        r_best.font.bold = True
-        r_best.font.color.rgb = CLR_SUCCESS_GREEN
+    r_best = p_note.add_run()
+    r_best.text = f'Best month: {best_month[0]} ({format_number(best_month[1])} impressions)'
+    r_best.font.name = FONT_NAME
+    r_best.font.size = Pt(10)
+    r_best.font.bold = True
+    r_best.font.color.rgb = CLR_SUCCESS_GREEN
 
-        r_sep = p_note.add_run()
-        r_sep.text = '    |    '
-        r_sep.font.name = FONT_NAME
-        r_sep.font.size = Pt(10)
-        r_sep.font.color.rgb = CLR_SUBTLE_GRAY
+    r_sep = p_note.add_run()
+    r_sep.text = '    |    '
+    r_sep.font.name = FONT_NAME
+    r_sep.font.size = Pt(10)
+    r_sep.font.color.rgb = CLR_SUBTLE_GRAY
 
-        r_worst = p_note.add_run()
-        r_worst.text = f'Worst month: {worst_month[0]} ({format_number(worst_month[1])} impressions)'
-        r_worst.font.name = FONT_NAME
-        r_worst.font.size = Pt(10)
-        r_worst.font.bold = True
-        r_worst.font.color.rgb = CLR_DANGER_RED
+    r_worst = p_note.add_run()
+    r_worst.text = f'Lowest month: {worst_month[0]} ({format_number(worst_month[1])} impressions)'
+    r_worst.font.name = FONT_NAME
+    r_worst.font.size = Pt(10)
+    r_worst.font.bold = True
+    r_worst.font.color.rgb = CLR_DANGER_RED
 
+    add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
@@ -1408,7 +1701,7 @@ def create_creatives_slides(prs, creatives, campaign_name, logo_path):
         add_slide_bg(slide)
 
         total_pages = math.ceil(total / 2)
-        add_heading(slide, f'Creatives By Rank ({page_num}/{total_pages})')
+        add_heading(slide, f'Creatives By Rank: {campaign_name} ({page_num}/{total_pages})')
         add_top_line(slide)
         add_logo(slide, logo_path)
 
@@ -1461,37 +1754,21 @@ def create_creatives_slides(prs, creatives, campaign_name, logo_path):
             r_stats.font.size = FONT_SIZE_CAPTION
             r_stats.font.color.rgb = CLR_SUBTLE_GRAY
 
-            img_url = creative.get('image_url')
-            if img_url:
-                img_io = download_image(img_url)
-                if img_io:
-                    slide.shapes.add_picture(
-                        img_io, pos['left'], pos['top'], pos['size'], pos['size']
-                    )
-                    # Add advertiser logo if available (#19)
-                    adv_logo_url = creative.get('advertiser_logo_url')
-                    if adv_logo_url:
-                        logo_io = download_image(adv_logo_url)
-                        if logo_io:
-                            logo_size = Inches(0.5)
-                            logo_left = pos['left'] + pos['size'] - logo_size
-                            logo_top = pos['top']
-                            slide.shapes.add_picture(
-                                logo_io, logo_left, logo_top, logo_size, logo_size
-                            )
-                    continue
+            image = download_image(creative.get('image_url'))
+            if image:
+                _add_fitted_picture(slide, image, pos['left'], pos['top'], pos['size'])
+                # Add advertiser logo if available (#19)
+                adv_logo = download_image(creative.get('advertiser_logo_url'))
+                if adv_logo:
+                    logo_size = Inches(0.5)
+                    _add_fitted_picture(
+                        slide, adv_logo,
+                        pos['left'] + pos['size'] - logo_size, pos['top'], logo_size)
+                continue
 
-            txPlaceholder = slide.shapes.add_textbox(
-                pos['left'], pos['top'] + Emu(1400000), pos['size'], Emu(400000)
-            )
-            tfp = txPlaceholder.text_frame
-            pp = tfp.paragraphs[0]
-            pp.alignment = PP_ALIGN.CENTER
-            rp = pp.add_run()
-            rp.text = creative.get('name', f'Creative #{rank}')
-            rp.font.name = FONT_NAME
-            rp.font.size = Pt(11)
-            rp.font.color.rgb = CLR_DARK_GRAY
+            _add_creative_placeholder(
+                slide, creative.get('name') or f'Creative #{rank}',
+                pos['left'], pos['top'], pos['size'])
 
 
 def create_top_creatives_all_campaigns_slide(prs, campaigns, logo_path):
@@ -1585,28 +1862,16 @@ def create_top_creatives_all_campaigns_slide(prs, campaigns, logo_path):
         r_stats.font.size = FONT_SIZE_CAPTION
         r_stats.font.color.rgb = CLR_SUBTLE_GRAY
 
-        # Image
-        img_url = creative.get('image_url')
-        if img_url:
-            img_io = download_image(img_url)
-            if img_io:
-                slide.shapes.add_picture(
-                    img_io, pos['left'], pos['top'], pos['size'], pos['size']
-                )
-                continue
+        # Image, or a grey card when there is none
+        image = download_image(creative.get('image_url'))
+        if image:
+            _add_fitted_picture(slide, image, pos['left'], pos['top'], pos['size'])
+        else:
+            _add_creative_placeholder(
+                slide, creative.get('name') or f'Creative #{rank}',
+                pos['left'], pos['top'], pos['size'])
 
-        # Placeholder text if no image
-        txPh = slide.shapes.add_textbox(
-            pos['left'], pos['top'] + Emu(900000), pos['size'], Emu(300000)
-        )
-        pp = txPh.text_frame.paragraphs[0]
-        pp.alignment = PP_ALIGN.CENTER
-        rp = pp.add_run()
-        rp.text = creative.get('name', f'Creative #{rank}')
-        rp.font.name = FONT_NAME
-        rp.font.size = Pt(10)
-        rp.font.color.rgb = CLR_DARK_GRAY
-
+    add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
@@ -1636,7 +1901,7 @@ def create_thankyou_slide(prs, logo_path):
     p2 = tf2.paragraphs[0]
     p2.alignment = PP_ALIGN.CENTER
     r2 = p2.add_run()
-    r2.text = 'Generated with LinkedIn Report Automation'
+    r2.text = (os.environ.get('REPORT_FOOTER') or 'Generated with LinkedIn Report Automation')[:120]
     r2.font.name = FONT_NAME
     r2.font.size = Pt(14)
     r2.font.color.rgb = CLR_SUBTLE_GRAY
@@ -1649,215 +1914,239 @@ def create_thankyou_slide(prs, logo_path):
 
 
 def _heatmap_color(value, min_val, max_val):
-    """Return an RGBColor on a red-yellow-green gradient.
+    """Return a soft tint on a red-yellow-green scale.
 
-    Lowest value = light red, middle = yellow, highest = deep green.
+    Lowest value = light red, middle = light yellow, highest = light green.
+    The tints are pale on purpose so black text stays easy to read.
     """
+    low, mid, high = (0xF8, 0xD0, 0xD0), (0xFF, 0xF5, 0xC2), (0xCF, 0xEB, 0xD8)
     if max_val == min_val:
-        return RGBColor(0xFF, 0xFF, 0x99)  # neutral yellow
-    ratio = (value - min_val) / (max_val - min_val)  # 0..1
+        return RGBColor(*mid)
+    ratio = max(0.0, min(1.0, (value - min_val) / (max_val - min_val)))
     if ratio <= 0.5:
-        # red to yellow  (ratio 0->0.5)
-        t = ratio / 0.5
-        r = int(0xCC + (0xFF - 0xCC) * (1 - t))  # 0xCC..0xFF fading
-        g = int(0x80 + (0xFF - 0x80) * t)
-        b = int(0x80 * (1 - t))
-        return RGBColor(min(r, 255), min(g, 255), min(b, 255))
+        a, b, w = low, mid, ratio / 0.5
     else:
-        # yellow to green  (ratio 0.5->1)
-        t = (ratio - 0.5) / 0.5
-        r = int(0xFF * (1 - t))
-        g = int(0xFF - (0xFF - 0x7A) * t)  # 0xFF -> 0x7A
-        b = int(0x42 * t)
-        return RGBColor(max(min(r, 255), 0), max(min(g, 255), 0), max(min(b, 255), 0))
+        a, b, w = mid, high, (ratio - 0.5) / 0.5
+    return RGBColor(*(int(a[i] + (b[i] - a[i]) * w) for i in range(3)))
 
 
 # --- NEW SLIDE GENERATORS ----------------------------------------------------
 
 
 def create_period_comparison_slide(prs, campaigns, logo_path):
-    """Period-over-period comparison: current month vs previous month per campaign."""
-    # Check if any campaign has monthly_trends with at least 2 entries
-    has_trends = any(len(c.get('monthly_trends', [])) >= 2 for c in campaigns)
-    if not has_trends:
-        return
+    """Latest month against the month before, per campaign.
 
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_slide_bg(slide)
-    add_heading(slide, 'Period-over-Period Comparison')
-    add_top_line(slide)
-
-    headers = ['Campaign', 'Metric', 'Previous', 'Current', '% Change']
-    col_widths = [Emu(2200000), Emu(1400000), Emu(1500000), Emu(1500000), Emu(1500000)]
-
-    # Collect rows
-    row_data = []
+    Four campaigns fit on one slide. More campaigns get more slides, so no
+    campaign is left out.
+    """
+    blocks = []
     for camp in campaigns:
-        trends = camp.get('monthly_trends', [])
+        trends = camp.get('monthly_trends') or []
         if len(trends) < 2:
             continue
         prev_month = trends[-2]
         curr_month = trends[-1]
-        name = camp.get('display_name', camp.get('name', 'Unknown'))[:22]
+        name = (camp.get('display_name') or camp.get('name') or 'Unknown')[:24]
+        label = f"{prev_month.get('month', '')} vs {curr_month.get('month', '')}".strip()
+
+        def _ctr(month):
+            imp = month.get('impressions') or 0
+            return (month.get('clicks') or 0) / imp * 100 if imp else 0.0
 
         metrics = [
-            ('Impressions', prev_month.get('impressions', 0), curr_month.get('impressions', 0)),
-            ('Clicks', prev_month.get('clicks', 0), curr_month.get('clicks', 0)),
-            ('CTR', prev_month.get('ctr', 0), curr_month.get('ctr', 0)),
-            ('Spend', prev_month.get('cost', 0), curr_month.get('cost', 0)),
+            ('Impressions', prev_month.get('impressions') or 0, curr_month.get('impressions') or 0),
+            ('Clicks', prev_month.get('clicks') or 0, curr_month.get('clicks') or 0),
+            ('CTR', _ctr(prev_month), _ctr(curr_month)),
+            ('Spend', prev_month.get('cost') or 0, curr_month.get('cost') or 0),
         ]
+        rows = []
         for metric_name, prev_val, curr_val in metrics:
-            prev_val = prev_val or 0
-            curr_val = curr_val or 0
             if prev_val > 0:
                 pct_change = (curr_val - prev_val) / prev_val * 100
             elif curr_val > 0:
                 pct_change = 100.0
             else:
                 pct_change = 0.0
-            row_data.append((name, metric_name, prev_val, curr_val, pct_change))
+            rows.append((name, metric_name, prev_val, curr_val, pct_change))
+        blocks.append((label, rows))
 
-    if not row_data:
+    if not blocks:
         return
 
-    rows = min(len(row_data), 16) + 1  # cap at 16 data rows + header
-    cols = len(headers)
-    table_height = min(Emu(350000) * rows, Emu(5400000))
+    per_slide = 4
+    pages = [blocks[i:i + per_slide] for i in range(0, len(blocks), per_slide)]
+    headers = ['Campaign', 'Metric', 'Month before', 'Latest month', '% Change']
+    col_widths = [Emu(2600000), Emu(1300000), Emu(1500000), Emu(1500000), Emu(1300000)]
 
-    table_shape = slide.shapes.add_table(
-        rows, cols, Emu(200000), Emu(900000), Emu(8100000), table_height
-    )
-    table = table_shape.table
-    for i, w in enumerate(col_widths):
-        table.columns[i].width = w
+    for page_no, page in enumerate(pages, start=1):
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        add_slide_bg(slide)
+        title = 'Month-over-Month Comparison'
+        if len(pages) > 1:
+            title += f' ({page_no}/{len(pages)})'
+        add_heading(slide, title)
+        add_top_line(slide)
 
-    for j, header in enumerate(headers):
-        cell = table.cell(0, j)
-        set_cell_fill(cell, CLR_LINKEDIN_BLUE)
-        set_cell_text(cell, header, font_size=FONT_SIZE_SMALL, bold=True,
-                     color=CLR_WHITE, alignment=PP_ALIGN.CENTER)
-        set_cell_border(cell)
+        row_data = [row for _, rows in page for row in rows]
+        month_labels = [label for label, rows in page for _ in rows]
+        rows_n = len(row_data) + 1
+        table_shape = slide.shapes.add_table(
+            rows_n, len(headers), Emu(470000), Emu(900000), Emu(8200000),
+            Emu(310000) * rows_n
+        )
+        table = table_shape.table
+        for i, w in enumerate(col_widths):
+            table.columns[i].width = w
 
-    for i, (name, metric, prev_val, curr_val, pct) in enumerate(row_data[:rows - 1]):
-        row_idx = i + 1
-        arrow = '\u2191' if pct >= 0 else '\u2193'  # up/down arrow
-        pct_color = CLR_SUCCESS_GREEN if pct >= 0 else CLR_DANGER_RED
-
-        if metric in ('Spend',):
-            prev_display = format_currency(prev_val) if prev_val else '$0.00'
-            curr_display = format_currency(curr_val) if curr_val else '$0.00'
-        elif metric == 'CTR':
-            prev_display = f'{prev_val:.2f}%'
-            curr_display = f'{curr_val:.2f}%'
-        else:
-            prev_display = format_number(prev_val)
-            curr_display = format_number(curr_val)
-
-        data = [name, metric, prev_display, curr_display, f'{arrow} {pct:+.1f}%']
-        for j, val in enumerate(data):
-            cell = table.cell(row_idx, j)
-            row_color = CLR_ROW_LIGHT if row_idx % 2 == 1 else CLR_WHITE
-            set_cell_fill(cell, row_color)
-            color = pct_color if j == 4 else CLR_BLACK
-            set_cell_text(cell, val, font_size=FONT_SIZE_SMALL,
-                         bold=(j == 0 or j == 4),
-                         color=color,
-                         alignment=PP_ALIGN.CENTER if j > 0 else PP_ALIGN.LEFT)
+        for j, header in enumerate(headers):
+            cell = table.cell(0, j)
+            set_cell_fill(cell, CLR_LINKEDIN_BLUE)
+            set_cell_text(cell, header, font_size=FONT_SIZE_SMALL, bold=True,
+                          color=CLR_WHITE, alignment=PP_ALIGN.CENTER)
             set_cell_border(cell)
 
-    add_accent_bar(slide)
-    add_logo(slide, logo_path)
+        for i, (name, metric, prev_val, curr_val, pct) in enumerate(row_data):
+            row_idx = i + 1
+            pct_color = CLR_SUCCESS_GREEN if pct >= 0 else CLR_DANGER_RED
+            if metric == 'Spend':
+                # Spending more is not good or bad on its own.
+                pct_color = CLR_DARK_GRAY
+                prev_display = format_currency(prev_val)
+                curr_display = format_currency(curr_val)
+            elif metric == 'CTR':
+                prev_display = f'{prev_val:.2f}%'
+                curr_display = f'{curr_val:.2f}%'
+            else:
+                prev_display = format_number(prev_val)
+                curr_display = format_number(curr_val)
+
+            first_of_block = (i % 4 == 0)
+            name_cell = (name + chr(10) + month_labels[i]) if first_of_block else ' '
+            data = [name_cell, metric, prev_display, curr_display, f'{pct:+.1f}%']
+            block_no = i // 4
+            row_color = CLR_ROW_LIGHT if block_no % 2 == 0 else CLR_WHITE
+            for j, val in enumerate(data):
+                cell = table.cell(row_idx, j)
+                set_cell_fill(cell, row_color)
+                color = pct_color if j == 4 else CLR_BLACK
+                set_cell_text(cell, val, font_size=FONT_SIZE_CAPTION if j == 0 else FONT_SIZE_SMALL,
+                              bold=(j == 0 or j == 4), color=color,
+                              alignment=PP_ALIGN.CENTER if j > 0 else PP_ALIGN.LEFT)
+                set_cell_border(cell)
+
+        # One tall name cell per campaign (four metric rows each).
+        for block_start in range(1, rows_n, 4):
+            block_end = min(block_start + 3, rows_n - 1)
+            if block_end > block_start:
+                table.cell(block_start, 0).merge(table.cell(block_end, 0))
+
+        add_accent_bar(slide)
+        add_logo(slide, logo_path)
+
+
+def _demo_rows(demo, pivot_key, legacy_key=None):
+    """(name, impressions) pairs for one demographic pivot, biggest first.
+
+    Reads the LinkedIn pivot keys (MEMBER_INDUSTRY and so on). The older
+    plain keys (industries, companies, job_titles) are still accepted.
+    """
+    items = (demo or {}).get(pivot_key) or ((demo or {}).get(legacy_key) if legacy_key else None) or []
+    rows = []
+    for item in items:
+        if isinstance(item, dict):
+            name = item.get('displayName') or item.get('name') or 'Unknown'
+            value = item.get('impressions', item.get('count', item.get('value', 0)))
+            rows.append((str(name), _safe_float(value) or 0))
+        elif isinstance(item, str):
+            rows.append((item, 0))
+    rows.sort(key=lambda x: x[1], reverse=True)
+    return rows
+
+
+def _join_names(names, limit):
+    """Join names with commas. Past ``limit`` characters, say how many more there are."""
+    shown, used = [], 0
+    for name in names:
+        extra = len(name) + (2 if shown else 0)
+        if shown and used + extra > limit:
+            break
+        shown.append(name)
+        used += extra
+    text = ', '.join(shown)
+    left = len(names) - len(shown)
+    return f'{text} +{left} more' if left else text
 
 
 def create_audience_overlap_slide(prs, campaigns, logo_path):
-    """Audience overlap analysis: industries/companies appearing across multiple campaigns."""
-    # Gather demographics data
-    industry_map = defaultdict(set)  # industry -> set of campaign names
-    company_map = defaultdict(set)   # company -> set of campaign names
+    """Audience overlap: industries and companies reached by more than one campaign."""
+    industry_map = defaultdict(dict)  # industry -> {campaign name: impressions}
+    company_map = defaultdict(dict)   # company -> {campaign name: impressions}
 
     for camp in campaigns:
-        demo = camp.get('demographics', {})
-        name = camp.get('display_name', camp.get('name', 'Unknown'))
-        for ind in demo.get('industries', []):
-            ind_name = ind if isinstance(ind, str) else ind.get('name', str(ind))
-            industry_map[ind_name].add(name)
-        for comp in demo.get('companies', []):
-            comp_name = comp if isinstance(comp, str) else comp.get('name', str(comp))
-            company_map[comp_name].add(name)
+        demo = camp.get('demographics', {}) or {}
+        name = _camp_name(camp)
+        for label, imp in _demo_rows(demo, 'MEMBER_INDUSTRY', 'industries'):
+            industry_map[label][name] = industry_map[label].get(name, 0) + (imp or 0)
+        for label, imp in _demo_rows(demo, 'MEMBER_COMPANY', 'companies'):
+            company_map[label][name] = company_map[label].get(name, 0) + (imp or 0)
 
-    # Filter to shared audiences (appear in 2+ campaigns)
+    # Keep only audiences that appear in 2 or more campaigns
     shared_industries = {k: v for k, v in industry_map.items() if len(v) >= 2}
     shared_companies = {k: v for k, v in company_map.items() if len(v) >= 2}
 
     if not shared_industries and not shared_companies:
-        return  # skip slide if no overlaps
+        return  # nothing is shared, so there is nothing to show
 
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     add_heading(slide, 'Audience Overlap Analysis')
     add_top_line(slide)
 
+    total_campaigns = len(campaigns)
+    row_h = Emu(300000)
     current_top = Emu(900000)
 
-    # Shared Industries table
-    if shared_industries:
-        items = sorted(shared_industries.items(), key=lambda x: len(x[1]), reverse=True)[:8]
+    for first_header, shared in (('Industry', shared_industries), ('Company', shared_companies)):
+        if not shared:
+            continue
+        items = sorted(shared.items(),
+                       key=lambda kv: (len(kv[1]), sum(kv[1].values())), reverse=True)[:6]
         rows = len(items) + 1
         table_shape = slide.shapes.add_table(
-            rows, 3, Emu(300000), current_top, Emu(8400000), Emu(320000) * rows
+            rows, 4, Emu(300000), current_top, Emu(8400000), row_h * rows
         )
         table = table_shape.table
-        table.columns[0].width = Emu(2800000)
-        table.columns[1].width = Emu(4200000)
-        table.columns[2].width = Emu(1400000)
+        for j, w in enumerate([Emu(2400000), Emu(3600000), Emu(1000000), Emu(1400000)]):
+            table.columns[j].width = w
 
-        for j, header in enumerate(['Industry', 'Campaigns', '# Shared']):
+        for j, header in enumerate([first_header, 'Seen in', 'Campaigns', 'Impressions']):
             cell = table.cell(0, j)
             set_cell_fill(cell, CLR_LINKEDIN_BLUE)
             set_cell_text(cell, header, font_size=FONT_SIZE_SMALL, bold=True,
                          color=CLR_WHITE, alignment=PP_ALIGN.CENTER)
             set_cell_border(cell)
 
-        for i, (ind_name, camp_names) in enumerate(items):
+        for i, (label, by_campaign) in enumerate(items):
             row_idx = i + 1
+            names = sorted(by_campaign, key=by_campaign.get, reverse=True)
+            if len(names) == total_campaigns and total_campaigns > 2:
+                seen_in = f'All {total_campaigns} campaigns'
+            else:
+                seen_in = _join_names(names, 56)
+            values = [_shorten(label, 38), seen_in, str(len(names)),
+                      format_number(sum(by_campaign.values()))]
             row_color = CLR_ROW_LIGHT if row_idx % 2 == 1 else CLR_WHITE
-            for j, val in enumerate([ind_name, ', '.join(sorted(camp_names))[:50], str(len(camp_names))]):
+            for j, val in enumerate(values):
                 cell = table.cell(row_idx, j)
                 set_cell_fill(cell, row_color)
                 set_cell_text(cell, val, font_size=FONT_SIZE_SMALL,
-                             alignment=PP_ALIGN.CENTER if j == 2 else PP_ALIGN.LEFT)
+                             alignment=PP_ALIGN.CENTER if j >= 2 else PP_ALIGN.LEFT)
                 set_cell_border(cell)
 
-        current_top = current_top + Emu(320000) * rows + Emu(200000)
+        current_top = current_top + row_h * rows + Emu(150000)
 
-    # Shared Companies table
-    if shared_companies and current_top < Emu(4500000):
-        items = sorted(shared_companies.items(), key=lambda x: len(x[1]), reverse=True)[:6]
-        rows = len(items) + 1
-        table_shape = slide.shapes.add_table(
-            rows, 3, Emu(300000), current_top, Emu(8400000), Emu(320000) * rows
-        )
-        table = table_shape.table
-        table.columns[0].width = Emu(2800000)
-        table.columns[1].width = Emu(4200000)
-        table.columns[2].width = Emu(1400000)
-
-        for j, header in enumerate(['Company', 'Campaigns', '# Shared']):
-            cell = table.cell(0, j)
-            set_cell_fill(cell, CLR_LINKEDIN_BLUE)
-            set_cell_text(cell, header, font_size=FONT_SIZE_SMALL, bold=True,
-                         color=CLR_WHITE, alignment=PP_ALIGN.CENTER)
-            set_cell_border(cell)
-
-        for i, (comp_name, camp_names) in enumerate(items):
-            row_idx = i + 1
-            row_color = CLR_ROW_LIGHT if row_idx % 2 == 1 else CLR_WHITE
-            for j, val in enumerate([comp_name, ', '.join(sorted(camp_names))[:50], str(len(camp_names))]):
-                cell = table.cell(row_idx, j)
-                set_cell_fill(cell, row_color)
-                set_cell_text(cell, val, font_size=FONT_SIZE_SMALL,
-                             alignment=PP_ALIGN.CENTER if j == 2 else PP_ALIGN.LEFT)
-                set_cell_border(cell)
+    _add_note(slide, 'Shows the top 6 of each kind, by how many campaigns reached them '
+              'and then by impressions.', Emu(300000), current_top, Emu(8400000))
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
@@ -1869,9 +2158,9 @@ def create_demographics_summary_slide(prs, campaign, logo_path):
     if not demo:
         return
 
-    industries = demo.get('industries', [])
-    job_titles = demo.get('job_titles', [])
-    companies = demo.get('companies', [])
+    industries = _demo_rows(demo, 'MEMBER_INDUSTRY', 'industries')
+    job_titles = _demo_rows(demo, 'MEMBER_JOB_TITLE', 'job_titles')
+    companies = _demo_rows(demo, 'MEMBER_COMPANY', 'companies')
 
     if not industries and not job_titles and not companies:
         return
@@ -1879,42 +2168,28 @@ def create_demographics_summary_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     camp_name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Demographics: {camp_name[:30]}')
+    add_heading(slide, f'Audience Summary: {camp_name}')
     add_top_line(slide)
 
     chart_configs = []  # (title, labels, values)
 
     def _extract_top5(items):
-        """Extract top 5 name/value pairs from demographics list."""
-        parsed = []
-        for item in items:
-            if isinstance(item, dict):
-                name = item.get('name', str(item))[:20]
-                value = item.get('count', item.get('value', item.get('percentage', 1)))
-                parsed.append((name, _safe_float(value) or 1))
-            elif isinstance(item, str):
-                parsed.append((item[:20], 1))
-        parsed.sort(key=lambda x: x[1], reverse=True)
-        return parsed[:5]
+        """Top 5 (name, impressions) pairs, listed so the biggest bar is on top."""
+        top = [(name[:28], value) for name, value in items[:5]]
+        return list(reversed(top))
 
-    if industries:
-        top5 = _extract_top5(industries)
+    for chart_title, items in (('Top industries by impressions', industries),
+                               ('Top job titles by impressions', job_titles),
+                               ('Top companies by impressions', companies)):
+        top5 = _extract_top5(items)
         if top5:
-            chart_configs.append(('Top Industries', [x[0] for x in top5], [x[1] for x in top5]))
-    if job_titles:
-        top5 = _extract_top5(job_titles)
-        if top5:
-            chart_configs.append(('Top Job Titles', [x[0] for x in top5], [x[1] for x in top5]))
-    if companies:
-        top5 = _extract_top5(companies)
-        if top5:
-            chart_configs.append(('Top Companies', [x[0] for x in top5], [x[1] for x in top5]))
+            chart_configs.append((chart_title, [x[0] for x in top5], [x[1] for x in top5]))
 
     if not chart_configs:
         return
 
     num_charts = len(chart_configs)
-    chart_height = Emu(1600000) if num_charts == 3 else Emu(2200000)
+    chart_height = Emu(1780000) if num_charts == 3 else Emu(2600000)
     chart_width = Emu(8000000)
     start_top = Emu(850000)
     gap = Emu(100000)
@@ -1933,6 +2208,12 @@ def create_demographics_summary_slide(prs, campaign, logo_path):
         )
         chart = chart_frame.chart
         chart.has_legend = False
+        chart.has_title = True
+        chart.chart_title.text_frame.text = title
+        title_run = chart.chart_title.text_frame.paragraphs[0].runs[0]
+        title_run.font.size = FONT_SIZE_SMALL
+        title_run.font.bold = True
+        title_run.font.name = FONT_NAME
         plot = chart.plots[0]
         plot.gap_width = 50
         series = plot.series[0]
@@ -1940,15 +2221,19 @@ def create_demographics_summary_slide(prs, campaign, logo_path):
         series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
         plot.has_data_labels = True
         plot.data_labels.show_value = True
+        plot.data_labels.number_format = '#,##0'
+        plot.data_labels.number_format_is_linked = False
         plot.data_labels.font.size = FONT_SIZE_CAPTION
         chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
+        chart.value_axis.tick_labels.font.size = FONT_SIZE_CAPTION
         chart.category_axis.tick_labels.font.size = FONT_SIZE_CAPTION
 
+    add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
 def create_campaign_funnel_slide(prs, campaign, logo_path):
-    """Campaign funnel: Impressions -> Clicks -> Engagements -> Conversions."""
+    """Campaign funnel: Impressions -> Clicks -> Conversions, with the rates between them."""
     imp = campaign.get('impressions') or 0
     clicks = campaign.get('clicks') or 0
     eng = campaign.get('engagements') or 0
@@ -1959,166 +2244,84 @@ def create_campaign_funnel_slide(prs, campaign, logo_path):
 
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    camp_name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Campaign Funnel: {camp_name[:28]}')
+    add_heading(slide, f'Campaign Funnel: {_camp_name(campaign)}')
     add_top_line(slide)
 
-    stages = [
-        ('Impressions', imp),
-        ('Clicks', clicks),
-        ('Engagements', eng),
-        ('Conversions', conv),
-    ]
+    stages = [('Impressions', imp), ('Clicks', clicks), ('Conversions', conv)]
+    _draw_funnel(slide, stages, Emu(500000), Emu(1100000), Emu(5600000), Emu(4400000))
 
-    chart_data = CategoryChartData()
-    chart_data.categories = [s[0] for s in stages]
-    chart_data.add_series('Funnel', [s[1] for s in stages])
-
-    chart_frame = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Emu(400000), Emu(850000), Emu(5800000), Emu(4500000),
-        chart_data
-    )
-    chart = chart_frame.chart
-    chart.has_legend = False
-    plot = chart.plots[0]
-    plot.gap_width = 80
-    series = plot.series[0]
-    series.format.fill.solid()
-    series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
-    plot.has_data_labels = True
-    plot.data_labels.show_value = True
-    plot.data_labels.font.size = FONT_SIZE_CAPTION
-    chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
-    chart.category_axis.tick_labels.font.size = FONT_SIZE_SMALL
-
-    # Conversion rates on the right
-    rates = []
-    if imp > 0 and clicks > 0:
-        rates.append(('Click Rate', clicks / imp * 100))
-    if clicks > 0 and eng > 0:
-        rates.append(('Engagement Rate', eng / clicks * 100))
-    if eng > 0 and conv > 0:
-        rates.append(('Conversion Rate', conv / eng * 100))
-    if imp > 0 and conv > 0:
-        rates.append(('Overall Conv.', conv / imp * 100))
-
-    stats_top = Emu(1100000)
-    for i, (label, rate) in enumerate(rates):
-        y = stats_top + i * Emu(600000)
-        txLbl = slide.shapes.add_textbox(Emu(6500000), y, Emu(2500000), Emu(200000))
-        p = txLbl.text_frame.paragraphs[0]
-        r = p.add_run()
-        r.text = label
-        r.font.name = FONT_NAME
-        r.font.size = Pt(10)
-        r.font.bold = True
-        r.font.color.rgb = CLR_SUBTLE_GRAY
-
-        txVal = slide.shapes.add_textbox(Emu(6500000), y + Emu(200000), Emu(2500000), Emu(300000))
-        pv = txVal.text_frame.paragraphs[0]
-        rv = pv.add_run()
-        rv.text = f'{rate:.2f}%'
-        rv.font.name = FONT_NAME
-        rv.font.size = Pt(20)
-        rv.font.bold = True
-        rv.font.color.rgb = CLR_ACCENT_DARK
+    stats = []
+    if imp > 0:
+        stats.append(('Click-through rate', f'{clicks / imp * 100:.2f}%'))
+    if clicks > 0:
+        stats.append(('Conversion rate (of clicks)', f'{conv / clicks * 100:.2f}%'))
+    if imp > 0 and eng:
+        stats.append(('Engagement rate', f'{eng / imp * 100:.2f}%'))
+    cost = _safe_float(campaign.get('cost_usd'))
+    if cost and conv:
+        stats.append(('Cost per conversion', format_currency(cost / conv)))
+    _add_side_stats(slide, stats)
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
 
 
 def create_ai_insights_slide(prs, campaigns, logo_path):
-    """AI-powered insights slide using Claude API."""
+    """AI-written insights slide.
+
+    Uses whichever AI provider is set up (Ollama, Claude or OpenAI, see
+    ``src/ollama_insights.py``). When none is set up, or AI is switched off,
+    no slide is added and the reason is printed. Returns True when a slide
+    was added.
+    """
     try:
-        import anthropic
-        api_key = os.environ.get('ANTHROPIC_API_KEY', '')
-        if not api_key:
-            return
-        client = anthropic.Anthropic()
-
-        # Build metrics summary
-        summary_parts = []
-        for c in campaigns:
-            name = c.get('display_name', c.get('name', 'Unknown'))
-            imp = c.get('impressions') or 0
-            clicks = c.get('clicks') or 0
-            eng = c.get('engagements') or 0
-            ctr = calc_ctr_value(imp, clicks)
-            cost = _safe_float(c.get('cost_usd')) or 0
-            eng_rate = _safe_float(c.get('engagement_rate')) or 0
-            cpc = _safe_float(c.get('cpc')) or 0
-            summary_parts.append(
-                f"Campaign '{name}': {imp} impressions, {clicks} clicks, "
-                f"CTR={ctr:.2f}% if ctr else 'N/A', {eng} engagements, "
-                f"engagement_rate={eng_rate:.2f}%, spend=${cost:.2f}, CPC=${cpc:.2f}"
-            )
-        metrics_text = '\n'.join(summary_parts)
-
-        message = client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=1024,
-            messages=[{
-                "role": "user",
-                "content": (
-                    f"You are a LinkedIn advertising analyst. Based on these campaign metrics, "
-                    f"provide exactly 5 strategic insights and recommendations. "
-                    f"Be specific and actionable. Keep each insight to 1-2 sentences.\n\n"
-                    f"Campaign Metrics:\n{metrics_text}\n\n"
-                    f"Return only the 5 insights as a numbered list (1. ... 2. ... etc.)"
-                ),
-            }],
-        )
-
-        response_text = message.content[0].text
-        insights = []
-        for line in response_text.strip().split('\n'):
-            line = line.strip()
-            if line and (line[0].isdigit() or line.startswith('-')):
-                # Strip leading number/bullet
-                clean = line.lstrip('0123456789.-) ').strip()
-                if clean:
-                    insights.append(clean)
-        insights = insights[:5]
-
+        from .ollama_insights import ai_status, generate_insights
+        status = ai_status()
+        if not status['enabled']:
+            print(f"    {status['message']}", file=sys.stderr)
+            return False
+        insights = [i for i in generate_insights(campaigns, allow_rules=False)
+                    if isinstance(i, dict) and (i.get('insight') or i.get('title'))][:5]
         if not insights:
-            return
+            print("    The AI model gave no usable insights. Slide skipped.", file=sys.stderr)
+            return False
 
         slide = prs.slides.add_slide(prs.slide_layouts[6])
         add_slide_bg(slide)
         add_heading(slide, 'AI-Powered Insights')
         add_top_line(slide)
 
-        txBox = slide.shapes.add_textbox(Emu(500000), Emu(950000), Emu(8100000), Emu(4800000))
+        txBox = slide.shapes.add_textbox(Emu(500000), Emu(900000), Emu(8100000), Emu(5000000))
         tf = txBox.text_frame
         tf.word_wrap = True
 
-        for i, insight in enumerate(insights):
-            if i == 0:
-                p = tf.paragraphs[0]
-            else:
-                p = tf.add_paragraph()
-            p.space_before = Pt(10)
-            p.space_after = Pt(10)
-
+        for i, item in enumerate(insights):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.space_before = Pt(6)
+            p.space_after = Pt(2)
             r_num = p.add_run()
-            r_num.text = f'  {i + 1}.  '
+            r_num.text = f"{i + 1}.  {str(item.get('title') or 'Insight')[:90]}"
             r_num.font.name = FONT_NAME
-            r_num.font.size = Pt(13)
+            r_num.font.size = Pt(12)
             r_num.font.bold = True
             r_num.font.color.rgb = CLR_LINKEDIN_BLUE
 
-            r_text = p.add_run()
-            r_text.text = insight
-            r_text.font.name = FONT_NAME
-            r_text.font.size = Pt(12)
-            r_text.font.color.rgb = CLR_DARK_GRAY
+            body = ' '.join(str(item.get(k) or '').strip()
+                            for k in ('insight', 'recommendation')).strip()
+            if body:
+                p_body = tf.add_paragraph()
+                p_body.space_after = Pt(4)
+                r_text = p_body.add_run()
+                r_text.text = body[:330]
+                r_text.font.name = FONT_NAME
+                r_text.font.size = Pt(10)
+                r_text.font.color.rgb = CLR_DARK_GRAY
 
-        # Footer note
-        txNote = slide.shapes.add_textbox(Emu(500000), Emu(6000000), Emu(8100000), Emu(300000))
+        txNote = slide.shapes.add_textbox(Emu(500000), Emu(6050000), Emu(8100000), Emu(300000))
         pn = txNote.text_frame.paragraphs[0]
         rn = pn.add_run()
-        rn.text = 'Insights generated by Claude AI based on campaign performance data'
+        rn.text = (f"Written by an AI model ({status['provider']}) from the campaign data. "
+                   "Check it against the numbers before sharing.")
         rn.font.name = FONT_NAME
         rn.font.size = FONT_SIZE_CAPTION
         rn.font.color.rgb = CLR_SUBTLE_GRAY
@@ -2126,9 +2329,11 @@ def create_ai_insights_slide(prs, campaigns, logo_path):
 
         add_accent_bar(slide)
         add_logo(slide, logo_path)
+        return True
 
-    except Exception:
-        return  # skip silently
+    except Exception as e:
+        print(f"    AI insights slide skipped: {e}", file=sys.stderr)
+        return False
 
 
 # --- BENCHMARKS 2026 ----------------------------------------------------------
@@ -2156,7 +2361,7 @@ def create_demo_companies_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Top Companies \u2014 {name}')
+    add_heading(slide, f'Top Companies: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2201,7 +2406,7 @@ def create_demo_industries_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Top Industries \u2014 {name}')
+    add_heading(slide, f'Top Industries: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2246,7 +2451,7 @@ def create_demo_job_titles_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Top Job Titles \u2014 {name}')
+    add_heading(slide, f'Top Job Titles: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2291,7 +2496,7 @@ def create_demo_job_functions_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Top Job Functions \u2014 {name}')
+    add_heading(slide, f'Top Job Functions: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2336,7 +2541,7 @@ def create_demo_seniority_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Seniority Distribution \u2014 {name}')
+    add_heading(slide, f'Seniority Distribution: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2390,7 +2595,7 @@ def create_demo_company_size_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Company Size Distribution \u2014 {name}')
+    add_heading(slide, f'Company Size Distribution: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2444,7 +2649,7 @@ def create_demo_geography_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Geographic Distribution \u2014 {name}')
+    add_heading(slide, f'Geographic Distribution: {name}')
     add_top_line(slide)
 
     demos = campaign.get('demographics', {})
@@ -2502,7 +2707,7 @@ def create_demo_device_slide(prs, campaign, logo_path):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
     name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Device Breakdown \u2014 {name}')
+    add_heading(slide, f'Device Breakdown: {name}')
     add_top_line(slide)
 
     chart_data = CategoryChartData()
@@ -2538,7 +2743,7 @@ def create_aggregate_industry_slide(prs, campaigns, logo_path):
     """Aggregate top 15 industries across all campaigns."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Top Industries \u2014 All Campaigns')
+    add_heading(slide, 'Top Industries: All Campaigns')
     add_top_line(slide)
 
     industry_totals = defaultdict(int)
@@ -2587,7 +2792,7 @@ def create_aggregate_seniority_slide(prs, campaigns, logo_path):
     """Aggregate seniority distribution across all campaigns (pie chart)."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Seniority Distribution \u2014 All Campaigns')
+    add_heading(slide, 'Seniority Distribution: All Campaigns')
     add_top_line(slide)
 
     seniority_totals = defaultdict(int)
@@ -2638,7 +2843,7 @@ def create_aggregate_company_size_slide(prs, campaigns, logo_path):
     """Aggregate company size distribution across all campaigns (pie chart)."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    add_heading(slide, 'Company Size Distribution \u2014 All Campaigns')
+    add_heading(slide, 'Company Size Distribution: All Campaigns')
     add_top_line(slide)
 
     size_totals = defaultdict(int)
@@ -2689,84 +2894,94 @@ def create_aggregate_company_size_slide(prs, campaigns, logo_path):
 
 
 def create_viral_performance_slide(prs, campaign, logo_path):
-    """Viral Performance: organic vs viral side by side bar chart."""
+    """Viral performance: what people's shares added on top of the paid results.
+
+    LinkedIn reports viral impressions, clicks and engagements separately
+    from the paid ones. They are extra results, not a part of the paid
+    totals, so nothing is subtracted here.
+    """
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Viral Performance \u2014 {name}')
+    add_heading(slide, f'Viral Performance: {_camp_name(campaign)}')
     add_top_line(slide)
 
-    organic_imp = (campaign.get('impressions') or 0) - (campaign.get('viral_impressions') or 0)
-    organic_clicks = (campaign.get('clicks') or 0) - (campaign.get('viral_clicks') or 0)
-    organic_eng = (campaign.get('engagements') or 0) - (campaign.get('viral_total_engagements') or 0)
-    viral_imp = campaign.get('viral_impressions') or 0
-    viral_clicks = campaign.get('viral_clicks') or 0
-    viral_eng = campaign.get('viral_total_engagements') or 0
+    rows = [
+        ('Impressions', campaign.get('impressions') or 0, campaign.get('viral_impressions') or 0),
+        ('Clicks', campaign.get('clicks') or 0, campaign.get('viral_clicks') or 0),
+        ('Engagements', campaign.get('engagements') or 0,
+         campaign.get('viral_total_engagements') or 0),
+    ]
+    shares = [(viral / paid * 100) if paid > 0 else None for _, paid, viral in rows]
 
+    # Table: paid next to viral
+    table_shape = slide.shapes.add_table(
+        len(rows) + 1, 4, Emu(400000), Emu(950000), Emu(5800000), Emu(360000) * (len(rows) + 1)
+    )
+    table = table_shape.table
+    for j, w in enumerate([Emu(1600000), Emu(1400000), Emu(1400000), Emu(1400000)]):
+        table.columns[j].width = w
+    for j, header in enumerate(['Metric', 'Paid', 'Viral', 'Viral as % of paid']):
+        cell = table.cell(0, j)
+        set_cell_fill(cell, CLR_LINKEDIN_BLUE)
+        set_cell_text(cell, header, font_size=FONT_SIZE_SMALL, bold=True,
+                     color=CLR_WHITE, alignment=PP_ALIGN.CENTER)
+        set_cell_border(cell)
+    for i, ((label, paid, viral), share) in enumerate(zip(rows, shares)):
+        row_idx = i + 1
+        row_color = CLR_ROW_LIGHT if row_idx % 2 == 1 else CLR_WHITE
+        values = [label, format_number(paid), format_number(viral),
+                  _pct(share) if share is not None else 'N/A']
+        for j, val in enumerate(values):
+            cell = table.cell(row_idx, j)
+            set_cell_fill(cell, row_color)
+            set_cell_text(cell, val, font_size=Pt(11), bold=(j == 0),
+                         alignment=PP_ALIGN.CENTER if j > 0 else PP_ALIGN.LEFT)
+            set_cell_border(cell)
+
+    # Chart: viral as a share of paid, so all three bars share one scale
     chart_data = CategoryChartData()
-    chart_data.categories = ['Impressions', 'Clicks', 'Engagements']
-    chart_data.add_series('Organic', [max(organic_imp, 0), max(organic_clicks, 0), max(organic_eng, 0)])
-    chart_data.add_series('Viral', [viral_imp, viral_clicks, viral_eng])
-
+    chart_data.categories = [label for label, _, _ in rows]
+    chart_data.add_series('Viral as % of paid', [round(s, 2) if s is not None else 0 for s in shares])
     chart_frame = slide.shapes.add_chart(
         XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Emu(400000), Emu(900000), Emu(5800000), Emu(4500000),
+        Emu(400000), Emu(2600000), Emu(5800000), Emu(3100000),
         chart_data
     )
     chart = chart_frame.chart
-    chart.has_legend = True
-    chart.legend.include_in_layout = False
-    chart.legend.font.size = FONT_SIZE_SMALL
-
+    chart.has_legend = False
+    chart.has_title = True
+    chart.chart_title.text_frame.text = 'Viral results as a share of paid results (%)'
+    title_run = chart.chart_title.text_frame.paragraphs[0].runs[0]
+    title_run.font.size = Pt(12)
+    title_run.font.bold = True
+    title_run.font.name = FONT_NAME
     plot = chart.plots[0]
     plot.gap_width = 100
-    plot.overlap = -20
-
-    series_organic = plot.series[0]
-    series_organic.format.fill.solid()
-    series_organic.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
-
-    series_viral = plot.series[1]
-    series_viral.format.fill.solid()
-    series_viral.format.fill.fore_color.rgb = CLR_ORANGE
-
+    series = plot.series[0]
+    series.format.fill.solid()
+    series.format.fill.fore_color.rgb = CLR_ORANGE
     plot.has_data_labels = True
     plot.data_labels.show_value = True
+    plot.data_labels.number_format = '0.00"%"'
+    plot.data_labels.number_format_is_linked = False
     plot.data_labels.font.size = FONT_SIZE_CAPTION
-
+    chart.value_axis.minimum_scale = 0
     chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
+    chart.value_axis.tick_labels.font.size = FONT_SIZE_CAPTION
     chart.category_axis.tick_labels.font.size = FONT_SIZE_SMALL
 
-    # Viral amplification rate on the right
-    viral_amp = _safe_float(campaign.get('viral_amplification_rate'))
-    stats_top = Emu(1100000)
+    _add_note(slide, 'Viral results come from people sharing the ad. LinkedIn counts them '
+              'separately, so they are on top of the paid numbers.',
+              Emu(400000), Emu(5750000), Emu(5800000), Emu(450000))
+
     stats = [
-        ('Viral Impressions', format_number(viral_imp)),
-        ('Viral Clicks', format_number(viral_clicks)),
-        ('Viral Engagements', format_number(viral_eng)),
+        ('Viral Impressions', format_number(rows[0][2])),
+        ('Viral Clicks', format_number(rows[1][2])),
+        ('Viral Engagements', format_number(rows[2][2])),
     ]
-    if viral_amp is not None:
-        stats.append(('Amplification Rate', f'{viral_amp:.2f}%'))
-
-    for i, (label, value) in enumerate(stats):
-        y = stats_top + i * Emu(550000)
-        txLbl = slide.shapes.add_textbox(Emu(6500000), y, Emu(2500000), Emu(200000))
-        p = txLbl.text_frame.paragraphs[0]
-        r = p.add_run()
-        r.text = label
-        r.font.name = FONT_NAME
-        r.font.size = Pt(10)
-        r.font.bold = True
-        r.font.color.rgb = CLR_SUBTLE_GRAY
-
-        txVal = slide.shapes.add_textbox(Emu(6500000), y + Emu(200000), Emu(2500000), Emu(250000))
-        pv = txVal.text_frame.paragraphs[0]
-        rv = pv.add_run()
-        rv.text = value
-        rv.font.name = FONT_NAME
-        rv.font.size = Pt(20)
-        rv.font.bold = True
-        rv.font.color.rgb = CLR_ACCENT_DARK
+    if shares[0] is not None:
+        stats.append(('Amplification Rate', f'{shares[0]:.2f}%'))
+    _add_side_stats(slide, stats, spacing=Emu(550000))
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
@@ -2776,91 +2991,42 @@ def create_viral_performance_slide(prs, campaign, logo_path):
 
 
 def create_lead_gen_funnel_slide(prs, campaign, logo_path):
-    """Lead Generation Funnel slide with conversion rates and cost per lead."""
+    """Lead generation funnel with the rate between each step and the cost per lead."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Lead Generation Funnel \u2014 {name}')
+    add_heading(slide, f'Lead Generation Funnel: {_camp_name(campaign)}')
     add_top_line(slide)
 
     impressions = campaign.get('impressions') or 0
-    lpc = campaign.get('landing_page_clicks') or 0
+    clicks = campaign.get('clicks') or 0
     form_opens = campaign.get('one_click_lead_form_opens') or 0
-    leads = campaign.get('oneClickLeads', campaign.get('one_click_leads', 0)) or 0
+    leads = campaign.get('one_click_leads') or 0
     qualified = campaign.get('qualified_leads') or 0
 
-    stages = [
-        ('Impressions', impressions),
-        ('LP Clicks', lpc),
-        ('Form Opens', form_opens),
-        ('Leads', leads),
-    ]
+    stages = [('Impressions', impressions)]
+    if clicks > 0:
+        stages.append(('Clicks', clicks))
+    if form_opens > 0:
+        stages.append(('Form opens', form_opens))
+    stages.append(('Leads', leads))
     if qualified > 0:
-        stages.append(('Qualified Leads', qualified))
+        stages.append(('Qualified leads', qualified))
 
-    # Filter to stages with values
-    stages = [(s, v) for s, v in stages if v > 0]
-    if not stages:
-        stages = [('Impressions', impressions), ('Leads', leads)]
+    _draw_funnel(slide, stages, Emu(500000), Emu(1000000), Emu(5600000), Emu(4700000))
 
-    chart_data = CategoryChartData()
-    chart_data.categories = [s for s, _ in stages]
-    chart_data.add_series('Funnel', [v for _, v in stages])
-
-    chart_frame = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Emu(400000), Emu(900000), Emu(5800000), Emu(4500000),
-        chart_data
-    )
-    chart = chart_frame.chart
-    chart.has_legend = False
-    plot = chart.plots[0]
-    plot.gap_width = 80
-    series = plot.series[0]
-    series.format.fill.solid()
-    series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
-    plot.has_data_labels = True
-    plot.data_labels.show_value = True
-    plot.data_labels.font.size = FONT_SIZE_CAPTION
-    chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
-    chart.category_axis.tick_labels.font.size = FONT_SIZE_SMALL
-
-    # Conversion rates and cost per lead on the right
-    rates = []
-    if impressions > 0 and lpc > 0:
-        rates.append(('Click Rate', f'{lpc / impressions * 100:.2f}%'))
-    if lpc > 0 and form_opens > 0:
-        rates.append(('Form Open Rate', f'{form_opens / lpc * 100:.2f}%'))
-    if form_opens > 0 and leads > 0:
-        rates.append(('Form Completion', f'{leads / form_opens * 100:.2f}%'))
-    elif impressions > 0 and leads > 0:
-        rates.append(('Overall Conv.', f'{leads / impressions * 100:.4f}%'))
-
+    stats = []
+    if impressions > 0 and clicks > 0:
+        stats.append(('Click-through rate', f'{clicks / impressions * 100:.2f}%'))
+    if form_opens > 0:
+        stats.append(('Form completion rate', f'{leads / form_opens * 100:.2f}%'))
+    elif clicks > 0:
+        stats.append(('Leads per click', f'{leads / clicks * 100:.2f}%'))
     cost = _safe_float(campaign.get('cost_usd'))
     if cost and leads > 0:
-        cpl = cost / leads
-        rates.append(('Cost per Lead', format_currency(cpl)))
-
-    stats_top = Emu(1100000)
-    for i, (label, value) in enumerate(rates):
-        y = stats_top + i * Emu(550000)
-        txLbl = slide.shapes.add_textbox(Emu(6500000), y, Emu(2500000), Emu(200000))
-        p = txLbl.text_frame.paragraphs[0]
-        r = p.add_run()
-        r.text = label
-        r.font.name = FONT_NAME
-        r.font.size = Pt(10)
-        r.font.bold = True
-        r.font.color.rgb = CLR_SUBTLE_GRAY
-
-        txVal = slide.shapes.add_textbox(Emu(6500000), y + Emu(200000), Emu(2500000), Emu(250000))
-        pv = txVal.text_frame.paragraphs[0]
-        rv = pv.add_run()
-        rv.text = value
-        rv.font.name = FONT_NAME
-        rv.font.size = Pt(20)
-        rv.font.bold = True
-        rv.font.color.rgb = CLR_ACCENT_DARK
+        stats.append(('Cost per lead', format_currency(cost / leads)))
+    if cost and qualified > 0:
+        stats.append(('Cost per qualified lead', format_currency(cost / qualified)))
+    _add_side_stats(slide, stats)
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
@@ -2870,11 +3036,10 @@ def create_lead_gen_funnel_slide(prs, campaign, logo_path):
 
 
 def create_messaging_performance_slide(prs, campaign, logo_path):
-    """Messaging Ads performance funnel: Sends -> Opens -> Clicks -> Conversions."""
+    """Messaging ads funnel: Sends -> Opens -> Clicks -> Conversions."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Messaging Performance \u2014 {name}')
+    add_heading(slide, f'Messaging Performance: {_camp_name(campaign)}')
     add_top_line(slide)
 
     sends = campaign.get('sends') or 0
@@ -2882,65 +3047,23 @@ def create_messaging_performance_slide(prs, campaign, logo_path):
     clicks = campaign.get('clicks') or 0
     conv = campaign.get('conversions') or 0
 
-    stages = [
-        ('Sends', sends),
-        ('Opens', opens),
-        ('Clicks', clicks),
-    ]
+    stages = [('Sends', sends), ('Opens', opens), ('Clicks', clicks)]
     if conv > 0:
         stages.append(('Conversions', conv))
 
-    chart_data = CategoryChartData()
-    chart_data.categories = [s for s, _ in stages]
-    chart_data.add_series('Messaging Funnel', [v for _, v in stages])
+    _draw_funnel(slide, stages, Emu(500000), Emu(1100000), Emu(5600000), Emu(4400000))
 
-    chart_frame = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Emu(400000), Emu(900000), Emu(5800000), Emu(4500000),
-        chart_data
-    )
-    chart = chart_frame.chart
-    chart.has_legend = False
-    plot = chart.plots[0]
-    plot.gap_width = 80
-    series = plot.series[0]
-    series.format.fill.solid()
-    series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
-    plot.has_data_labels = True
-    plot.data_labels.show_value = True
-    plot.data_labels.font.size = FONT_SIZE_CAPTION
-    chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
-    chart.category_axis.tick_labels.font.size = FONT_SIZE_SMALL
-
-    # Rates on the right
-    rates = []
-    if sends > 0 and opens > 0:
-        rates.append(('Open Rate', f'{opens / sends * 100:.2f}%'))
-    if opens > 0 and clicks > 0:
-        rates.append(('CTR (of opens)', f'{clicks / opens * 100:.2f}%'))
-    elif sends > 0 and clicks > 0:
-        rates.append(('CTR (of sends)', f'{clicks / sends * 100:.2f}%'))
-
-    stats_top = Emu(1100000)
-    for i, (label, value) in enumerate(rates):
-        y = stats_top + i * Emu(550000)
-        txLbl = slide.shapes.add_textbox(Emu(6500000), y, Emu(2500000), Emu(200000))
-        p = txLbl.text_frame.paragraphs[0]
-        r = p.add_run()
-        r.text = label
-        r.font.name = FONT_NAME
-        r.font.size = Pt(10)
-        r.font.bold = True
-        r.font.color.rgb = CLR_SUBTLE_GRAY
-
-        txVal = slide.shapes.add_textbox(Emu(6500000), y + Emu(200000), Emu(2500000), Emu(250000))
-        pv = txVal.text_frame.paragraphs[0]
-        rv = pv.add_run()
-        rv.text = value
-        rv.font.name = FONT_NAME
-        rv.font.size = Pt(20)
-        rv.font.bold = True
-        rv.font.color.rgb = CLR_ACCENT_DARK
+    stats = []
+    if sends > 0:
+        stats.append(('Open rate', f'{opens / sends * 100:.2f}%'))
+    if opens > 0:
+        stats.append(('Click rate (of opens)', f'{clicks / opens * 100:.2f}%'))
+    if sends > 0:
+        stats.append(('Click rate (of sends)', f'{clicks / sends * 100:.2f}%'))
+    cost = _safe_float(campaign.get('cost_usd'))
+    if cost and sends > 0:
+        stats.append(('Cost per send', format_currency(cost / sends)))
+    _add_side_stats(slide, stats)
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
@@ -2950,11 +3073,10 @@ def create_messaging_performance_slide(prs, campaign, logo_path):
 
 
 def create_document_performance_slide(prs, campaign, logo_path):
-    """Document Ads performance funnel: Impressions -> Q1 -> Midpoint -> Q3 -> Completions."""
+    """Document ads funnel: Impressions -> 25% -> 50% -> 75% -> read to the end."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_slide_bg(slide)
-    name = campaign.get('display_name', campaign.get('name', 'Unknown'))
-    add_heading(slide, f'Document Performance \u2014 {name}')
+    add_heading(slide, f'Document Performance: {_camp_name(campaign)}')
     add_top_line(slide)
 
     impressions = campaign.get('impressions') or 0
@@ -2965,54 +3087,20 @@ def create_document_performance_slide(prs, campaign, logo_path):
 
     stages = [
         ('Impressions', impressions),
-        ('25% Read', q1),
-        ('50% Read', mid),
-        ('75% Read', q3),
-        ('Completed', completions),
+        ('Read 25%', q1),
+        ('Read 50%', mid),
+        ('Read 75%', q3),
+        ('Read to the end', completions),
     ]
+    _draw_funnel(slide, stages, Emu(500000), Emu(1000000), Emu(5600000), Emu(4700000))
 
-    chart_data = CategoryChartData()
-    chart_data.categories = [s for s, _ in stages]
-    chart_data.add_series('Document Funnel', [v for _, v in stages])
-
-    chart_frame = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Emu(400000), Emu(900000), Emu(5800000), Emu(4500000),
-        chart_data
-    )
-    chart = chart_frame.chart
-    chart.has_legend = False
-    plot = chart.plots[0]
-    plot.gap_width = 80
-    series = plot.series[0]
-    series.format.fill.solid()
-    series.format.fill.fore_color.rgb = CLR_LINKEDIN_BLUE
-    plot.has_data_labels = True
-    plot.data_labels.show_value = True
-    plot.data_labels.font.size = FONT_SIZE_CAPTION
-    chart.value_axis.major_gridlines.format.line.color.rgb = CLR_BORDER
-    chart.category_axis.tick_labels.font.size = FONT_SIZE_SMALL
-
-    # Completion rate on the right
+    stats = []
     if impressions > 0:
-        comp_rate = completions / impressions * 100
-        txLbl = slide.shapes.add_textbox(Emu(6500000), Emu(1100000), Emu(2500000), Emu(200000))
-        p = txLbl.text_frame.paragraphs[0]
-        r = p.add_run()
-        r.text = 'Completion Rate'
-        r.font.name = FONT_NAME
-        r.font.size = Pt(10)
-        r.font.bold = True
-        r.font.color.rgb = CLR_SUBTLE_GRAY
-
-        txVal = slide.shapes.add_textbox(Emu(6500000), Emu(1300000), Emu(2500000), Emu(300000))
-        pv = txVal.text_frame.paragraphs[0]
-        rv = pv.add_run()
-        rv.text = f'{comp_rate:.1f}%'
-        rv.font.name = FONT_NAME
-        rv.font.size = Pt(22)
-        rv.font.bold = True
-        rv.font.color.rgb = CLR_ACCENT_DARK
+        stats.append(('Started reading (of impressions)', f'{q1 / impressions * 100:.2f}%'))
+        stats.append(('Read to the end (of impressions)', f'{completions / impressions * 100:.2f}%'))
+    if q1 > 0:
+        stats.append(('Finished, of those who started', f'{completions / q1 * 100:.1f}%'))
+    _add_side_stats(slide, stats)
 
     add_accent_bar(slide)
     add_logo(slide, logo_path)
@@ -3068,8 +3156,8 @@ def create_detailed_benchmarks_slide(prs, campaigns, logo_path):
                           f'{bench_eng:.1f}%',
                           overall_eng_rate >= bench_eng))
 
-    # Video View Through Rate
-    if total_video_views > 0:
+    # Video View Through Rate (only when completion counts were supplied)
+    if total_video_views > 0 and total_video_completions > 0:
         rows_data.append(('Video View-Through Rate', f'{video_vtr:.1f}%',
                           f'{BENCHMARKS_2026["video_view_through_rate"]:.1f}%',
                           video_vtr >= BENCHMARKS_2026['video_view_through_rate']))
@@ -3079,7 +3167,7 @@ def create_detailed_benchmarks_slide(prs, campaigns, logo_path):
                           f'{BENCHMARKS_2026["ctr_single_image"]:.2f}%',
                           overall_ctr >= BENCHMARKS_2026['ctr_single_image']))
 
-    headers = ['Metric', 'Your Performance', 'Industry Benchmark', 'Status']
+    headers = ['Metric', 'Your Performance', 'Industry Benchmark', 'Compared']
     rows = len(rows_data) + 1
     cols = len(headers)
     col_widths = [Emu(2500000), Emu(2000000), Emu(2200000), Emu(1500000)]
@@ -3102,7 +3190,7 @@ def create_detailed_benchmarks_slide(prs, campaigns, logo_path):
 
     for i, (metric, perf, bench, beating) in enumerate(rows_data):
         row_idx = i + 1
-        status_text = 'Above' if beating else 'Below'
+        status_text = 'Better' if beating else 'Behind'
         status_color = CLR_SUCCESS_GREEN if beating else CLR_DANGER_RED
         row_color = CLR_ROW_LIGHT if row_idx % 2 == 1 else CLR_WHITE
 
@@ -3124,7 +3212,8 @@ def create_detailed_benchmarks_slide(prs, campaigns, logo_path):
     txNote = slide.shapes.add_textbox(Emu(500000), note_top, Emu(8200000), Emu(300000))
     pn = txNote.text_frame.paragraphs[0]
     rn = pn.add_run()
-    rn.text = 'Benchmarks based on 2026 LinkedIn advertising industry averages'
+    rn.text = ('Benchmarks are rough 2026 averages for LinkedIn ads and vary by industry and '
+               'region. For CPC and CPM, lower is better.')
     rn.font.name = FONT_NAME
     rn.font.size = FONT_SIZE_CAPTION
     rn.font.color.rgb = CLR_SUBTLE_GRAY
@@ -3137,25 +3226,52 @@ def create_detailed_benchmarks_slide(prs, campaigns, logo_path):
 # --- MAIN ---------------------------------------------------------------------
 
 
-def generate_report(input_json_path, output_pptx_path,
-                    logo_path='assets/logo.png', csv_dir=None):
-    """Generate the full PPTX report from JSON input."""
-    with open(input_json_path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
+def _env_flag(name, default=False):
+    """Read a true/false setting from the environment."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == '':
+        return default
+    return raw.strip().lower() in ('1', 'true', 'yes', 'on')
 
-    report_date = data.get('report_date', datetime.now().strftime('%d-%m-%Y'))
-    campaigns = data.get('campaigns', [])
-    sheet_url = data.get('google_sheet_url', '')
+
+def generate_report(input_json_path, output_pptx_path,
+                    logo_path='assets/logo.png', csv_dir=None,
+                    include_ai=None, export_pdf_too=None):
+    """Generate the full PPTX report from JSON input.
+
+    include_ai: True or False to force the AI insights slide on or off.
+        None (default) follows the AI_INSIGHTS_ENABLED setting.
+    export_pdf_too: True to also save a PDF next to the deck (needs
+        LibreOffice). None (default) follows the PDF_EXPORT setting.
+
+    Returns a dict: {'pptx', 'pdf', 'slides', 'campaigns', 'sheet_url'}.
+    Raises ValueError when the input has no campaigns.
+    """
+    with open(input_json_path, 'r', encoding='utf-8') as f:
+        raw_data = json.load(f)
+
+    # Clean the data and work out every ratio in one place, so the deck shows
+    # the same numbers as the dashboard.
+    from .metrics import normalize_report
+    data = normalize_report(raw_data)
+    campaigns = data['campaigns']
+    if not campaigns:
+        raise ValueError(
+            'This report has no campaigns, so there is nothing to put in a deck. '
+            'Check the input file or the campaign selection.')
+
+    report_date = data.get('report_date') or datetime.now().strftime('%d-%m-%Y')
+    sheet_url = data.get('google_sheet_url', '') or ''
 
     # Upload demographics to Google Sheets if csv_dir is provided
     if csv_dir and os.path.isdir(csv_dir) and not sheet_url:
         try:
             from .sheets_uploader import upload_to_sheets
-            sheet_url = upload_to_sheets(csv_dir, report_date)
-            if sheet_url:
-                data['google_sheet_url'] = sheet_url
+            sheet_url = upload_to_sheets(csv_dir, report_date) or ''
+            if sheet_url and isinstance(raw_data, dict):
+                raw_data['google_sheet_url'] = sheet_url
                 with open(input_json_path, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, indent=2)
+                    json.dump(raw_data, f, indent=2)
         except Exception as e:
             print(f"Google Sheets upload failed: {e}", file=sys.stderr)
             sheet_url = ''
@@ -3164,72 +3280,83 @@ def generate_report(input_json_path, output_pptx_path,
     prs.slide_width = SLIDE_WIDTH
     prs.slide_height = SLIDE_HEIGHT
 
+    # Sections for the table of contents: (title, first slide, level).
+    # The slide numbers are worked out without the contents pages, which are
+    # added at the end and then moved up to sit right after the title slide.
+    toc = []
+
+    def section(title, builder, *args, level=0):
+        """Run one slide builder. List it in the contents if it added a slide."""
+        before = len(prs.slides)
+        builder(*args)
+        if len(prs.slides) > before:
+            toc.append((title, before + 1, level))
+
     # 1. Title slide
     print("  Creating title slide...", file=sys.stderr)
-    create_title_slide(prs, report_date, logo_path)
+    create_title_slide(prs, report_date, logo_path,
+                       account_name=os.environ.get('COMPANY_NAME') or data.get('account_name', ''),
+                       date_range=data.get('date_range'))
 
-    # 2. Table of Contents
-    print("  Creating table of contents...", file=sys.stderr)
-    create_table_of_contents_slide(prs, campaigns, logo_path)
-
-    # 3. Executive summary
+    # 2. Executive summary
     print("  Creating executive summary...", file=sys.stderr)
-    create_executive_summary_slide(prs, campaigns, logo_path)
+    section('Executive Summary', create_executive_summary_slide, prs, campaigns, logo_path)
 
-    # 4. Key Insights
+    # 3. Key Insights
     print("  Creating key insights...", file=sys.stderr)
-    create_key_insights_slide(prs, campaigns, logo_path)
+    section('Key Insights', create_key_insights_slide, prs, campaigns, logo_path)
 
-    # 4b. AI-Powered Insights (if Claude API available)
-    print("  Creating AI insights (if available)...", file=sys.stderr)
-    create_ai_insights_slide(prs, campaigns, logo_path)
+    # 3b. AI-written insights (only when an AI model is set up and switched on)
+    if include_ai is None:
+        include_ai = _env_flag('AI_INSIGHTS_ENABLED', True)
+    if include_ai:
+        print("  Creating AI insights (if a model is set up)...", file=sys.stderr)
+        section('AI-Powered Insights', create_ai_insights_slide, prs, campaigns, logo_path)
+    else:
+        print("  AI insights are off. Skipping the AI slide.", file=sys.stderr)
 
-    # 5. Campaign overview table
+    # 4. Campaign overview table
     print("  Creating campaign overview...", file=sys.stderr)
-    create_overall_metrics_slide(prs, campaigns, logo_path)
+    section('Campaign Overview', create_overall_metrics_slide, prs, campaigns, logo_path)
 
-    # 6. Impressions comparison chart (2+ campaigns)
+    # 5-7. Comparison charts (need 2 or more campaigns)
     if len(campaigns) >= 2:
         print("  Creating impressions chart...", file=sys.stderr)
-        create_impressions_chart_slide(prs, campaigns, logo_path)
-
-    # 7. Campaign Ranking (2+ campaigns)
-    if len(campaigns) >= 2:
+        section('Impressions Comparison', create_impressions_chart_slide, prs, campaigns, logo_path)
         print("  Creating campaign ranking...", file=sys.stderr)
-        create_campaign_ranking_slide(prs, campaigns, logo_path)
-
-    # 8. CTR Comparison (2+ campaigns)
-    if len(campaigns) >= 2:
+        section('Campaign Ranking', create_campaign_ranking_slide, prs, campaigns, logo_path)
         print("  Creating CTR comparison...", file=sys.stderr)
-        create_ctr_comparison_slide(prs, campaigns, logo_path)
+        section('CTR Comparison', create_ctr_comparison_slide, prs, campaigns, logo_path)
 
-    # 9. Engagement breakdown (aggregate)
+    # 8. Engagement breakdown (aggregate)
     has_engagement_data = any(
-        (c.get('likes') or 0) + (c.get('comments') or 0) + (c.get('shares') or 0) > 0
+        (c.get('likes') or 0) + (c.get('comments') or 0) + (c.get('shares') or 0)
+        + (c.get('reactions') or 0) > 0
         for c in campaigns
     )
     if has_engagement_data:
         print("  Creating engagement breakdown...", file=sys.stderr)
-        create_engagement_breakdown_slide(prs, campaigns, logo_path)
+        section('Engagement Breakdown', create_engagement_breakdown_slide, prs, campaigns, logo_path)
 
-    # 10. Cost analysis (if any campaign has spend data)
+    # 9. Cost analysis (if any campaign has spend data)
     has_spend = any(_safe_float(c.get('cost_usd')) for c in campaigns)
     if has_spend:
         print("  Creating cost analysis...", file=sys.stderr)
-        create_cost_analysis_slide(prs, campaigns, logo_path)
+        section('Cost & Efficiency Analysis', create_cost_analysis_slide, prs, campaigns, logo_path)
 
-    # 10b. Period-over-period comparison
+    # 10. Month-over-month comparison
     print("  Creating period comparison...", file=sys.stderr)
-    create_period_comparison_slide(prs, campaigns, logo_path)
+    section('Month-over-Month Comparison', create_period_comparison_slide, prs, campaigns, logo_path)
 
     # 11. Per-campaign sections
+    toc.append(('Per-Campaign Deep Dives', len(prs.slides) + 1, 0))
     for camp in campaigns:
         name = camp.get('display_name', camp.get('name', 'Unknown'))
         geo = camp.get('geo_display', '')
         print(f"  Creating section for: {name} ({geo})...", file=sys.stderr)
 
         # Campaign title
-        create_campaign_title_slide(prs, name, geo, logo_path)
+        section(name, create_campaign_title_slide, prs, name, geo, logo_path, level=1)
 
         # Performance dashboard (KPI cards)
         create_performance_dashboard_slide(prs, camp, logo_path)
@@ -3292,9 +3419,9 @@ def generate_report(input_json_path, output_pptx_path,
             if demos.get('MEMBER_REGION_V2') or demos.get('MEMBER_COUNTRY_V2'):
                 print(f"    Adding geographic distribution for: {name}...", file=sys.stderr)
                 create_demo_geography_slide(prs, camp, logo_path)
-            if camp.get('device_breakdown'):
-                print(f"    Adding device breakdown for: {name}...", file=sys.stderr)
-                create_demo_device_slide(prs, camp, logo_path)
+        if camp.get('device_breakdown'):
+            print(f"    Adding device breakdown for: {name}...", file=sys.stderr)
+            create_demo_device_slide(prs, camp, logo_path)
 
         # Viral performance (skip when viral data is negligible)
         viral_imp = camp.get('viral_impressions', 0) or 0
@@ -3303,73 +3430,102 @@ def generate_report(input_json_path, output_pptx_path,
             create_viral_performance_slide(prs, camp, logo_path)
 
         # Lead gen funnel
-        if camp.get('one_click_lead_form_opens', 0) > 0 or camp.get('oneClickLeads', 0) > 0:
+        if camp.get('one_click_lead_form_opens') or camp.get('one_click_leads'):
             print(f"    Adding lead gen funnel for: {name}...", file=sys.stderr)
             create_lead_gen_funnel_slide(prs, camp, logo_path)
 
         # Messaging performance
-        if camp.get('sends', 0) > 0:
+        if camp.get('sends'):
             print(f"    Adding messaging performance for: {name}...", file=sys.stderr)
             create_messaging_performance_slide(prs, camp, logo_path)
 
         # Document performance
-        if camp.get('document_completions', 0) > 0:
+        if camp.get('document_completions') or camp.get('document_first_quartile'):
             print(f"    Adding document performance for: {name}...", file=sys.stderr)
             create_document_performance_slide(prs, camp, logo_path)
 
-    # 11b. Audience overlap analysis
+    # 12. Audience overlap analysis
     print("  Creating audience overlap analysis...", file=sys.stderr)
-    create_audience_overlap_slide(prs, campaigns, logo_path)
+    section('Audience Overlap Analysis', create_audience_overlap_slide, prs, campaigns, logo_path)
 
-    # Aggregate demographics
+    # 13. Aggregate demographics
     has_demos = any(camp.get('demographics') for camp in campaigns)
     if has_demos:
+        before = len(prs.slides)
         print("  Creating aggregate industry slide...", file=sys.stderr)
         create_aggregate_industry_slide(prs, campaigns, logo_path)
         print("  Creating aggregate seniority slide...", file=sys.stderr)
         create_aggregate_seniority_slide(prs, campaigns, logo_path)
         print("  Creating aggregate company size slide...", file=sys.stderr)
         create_aggregate_company_size_slide(prs, campaigns, logo_path)
+        if len(prs.slides) > before:
+            toc.append(('Audience: All Campaigns', before + 1, 0))
 
-    # Detailed benchmarks
+    # 14. Detailed benchmarks
     print("  Creating detailed benchmarks slide...", file=sys.stderr)
-    create_detailed_benchmarks_slide(prs, campaigns, logo_path)
+    section('Performance vs Benchmarks', create_detailed_benchmarks_slide, prs, campaigns, logo_path)
 
-    # 12. Top Creatives Across All Campaigns
+    # 15. Top Creatives Across All Campaigns
     has_any_creatives = any(camp.get('creatives') for camp in campaigns)
     if has_any_creatives:
         print("  Creating top creatives across all campaigns...", file=sys.stderr)
-        create_top_creatives_all_campaigns_slide(prs, campaigns, logo_path)
+        section('Top Creatives Across All Campaigns',
+                create_top_creatives_all_campaigns_slide, prs, campaigns, logo_path)
 
-    # 13. Thank You slide
+    # 16. Thank You slide
     print("  Creating Thank You slide...", file=sys.stderr)
     create_thankyou_slide(prs, logo_path)
 
-    # Add slide numbers to all slides except title (first) and thank you (last)
+    # 17. Table of contents, built last so it can show real slide numbers,
+    # then moved up to sit right after the title slide.
+    print("  Creating table of contents...", file=sys.stderr)
+    per_slide = 40
+    toc_pages = max(1, math.ceil(len(toc) / per_slide))
+    entries = [(title, number + toc_pages, level) for title, number, level in toc]
+    create_table_of_contents_slide(prs, entries, logo_path, per_column=per_slide // 2)
+    _move_last_slides_to(prs, toc_pages, 1)
+
+    _polish_charts(prs)
+
+    # Slide numbers on every slide except the title (first) and thank you (last)
     total_slides = len(prs.slides)
-    numberable_count = total_slides - 2  # exclude title and thank you
-    slide_num = 0
-    for i, slide in enumerate(prs.slides):
-        if i == 0 or i == total_slides - 1:
-            continue  # skip title and thank you
-        slide_num += 1
-        _add_slide_number(slide, slide_num, numberable_count)
+    if _env_flag('SLIDE_FOOTER_ENABLED', True):
+        for i, slide in enumerate(prs.slides):
+            if i == 0 or i == total_slides - 1:
+                continue
+            _add_slide_number(slide, i + 1, total_slides)
 
     # Save
+    out_dir = os.path.dirname(os.path.abspath(output_pptx_path))
+    os.makedirs(out_dir, exist_ok=True)
     prs.save(output_pptx_path)
     print(f"  Report saved to: {output_pptx_path}", file=sys.stderr)
 
-    # Attempt PDF export
-    try:
-        from .pdf_exporter import export_pdf
-        pdf_result = export_pdf(output_pptx_path)
-        if pdf_result:
-            print(f"  PDF also saved to: {pdf_result}", file=sys.stderr)
-    except Exception as e:
-        print(f"  PDF export skipped: {e}", file=sys.stderr)
+    # PDF export, only when asked for (PDF_EXPORT=true or export_pdf_too=True)
+    pdf_result = ''
+    if export_pdf_too is None:
+        export_pdf_too = _env_flag('PDF_EXPORT', False)
+    if export_pdf_too:
+        try:
+            from .pdf_exporter import export_pdf
+            pdf_result = export_pdf(output_pptx_path) or ''
+            if pdf_result:
+                print(f"  PDF also saved to: {pdf_result}", file=sys.stderr)
+            else:
+                print("  PDF not created: LibreOffice was not found.", file=sys.stderr)
+        except Exception as e:
+            print(f"  PDF export skipped: {e}", file=sys.stderr)
 
+    # The n8n workflow reads these two lines from stdout.
     print(output_pptx_path)
     print(sheet_url if sheet_url else '')
+    return {
+        'pptx': output_pptx_path,
+        'pdf': pdf_result,
+        'slides': total_slides,
+        'campaigns': len(campaigns),
+        'sheet_url': sheet_url,
+    }
 
 
 if __name__ == '__main__':

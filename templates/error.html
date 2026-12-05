@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} - LinkedIn Report Automation{% endblock %}
+{% block page_title %}{% if code == 404 %}Page not found{% else %}Something went wrong{% endif %}{% endblock %}
+{% block breadcrumb %}<a href="{{ url_for('dashboard') }}">Dashboard</a> / Error {{ code }}{% endblock %}
+
+{% block content %}
+<div class="card" style="max-width:640px;">
+  <h3 style="margin-bottom:10px;">{{ message }}</h3>
+  <p style="color:var(--muted);margin-bottom:16px;">
+    {% if code == 404 %}Check the address, or go back to the dashboard and pick a report from the list.
+    {% else %}Nothing was lost. Go back and try again. If it keeps happening, the server log shows the cause.{% endif %}
+  </p>
+  <a href="{{ url_for('dashboard') }}" class="btn btn-primary">Back to the dashboard</a>
+</div>
+{% endblock %}

@@ -1,25 +1,39 @@
 #!/usr/bin/env python3
 """
 Flask web dashboard for LinkedIn Report Automation.
-Single local interface for generating, viewing, and managing reports.
+One local page for making, viewing and managing reports.
 
 Usage:
     python app.py
     Open http://localhost:5000
+
+Works with no LinkedIn account: a bundled sample report (made-up data) is
+loaded on first start, and the Import page builds a report from a CSV file.
 """
 
+import csv
+import io
 import json
 import logging
 import os
+import re
+import secrets
+import shutil
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from flask import (
-    Flask, render_template, request, redirect, url_for,
+    Flask, Response, render_template, request, redirect, url_for,
     flash, send_file, jsonify, send_from_directory,
+)
+from werkzeug.exceptions import HTTPException
+
+from src.metrics import (
+    DEMOGRAPHIC_PIVOTS, aggregate, display_campaigns, merge_demographics,
+    month_sort_key, normalize_report, regroup_trends,
 )
 
 # Project root
@@ -28,57 +42,191 @@ OUTPUT_DIR = BASE_DIR / 'output'
 ASSETS_DIR = BASE_DIR / 'assets'
 SAMPLES_DIR = BASE_DIR / 'samples'
 ENV_PATH = BASE_DIR / '.env'
+STATE_PATH = BASE_DIR / 'data' / 'dashboard_state.json'
+
+DEMO_REPORT_NAME = 'report_data_demo'
+REPORT_EXTENSIONS = ('.pptx', '.json', '.html', '.pdf', '.csv')
+
+try:
+    APP_VERSION = (BASE_DIR / 'VERSION').read_text(encoding='utf-8').strip() or 'dev'
+except OSError:
+    APP_VERSION = 'dev'
+
+
+def _read_env_file(path):
+    """Read KEY=VALUE lines from a .env file. A missing file gives {}."""
+    values = {}
+    try:
+        text = Path(path).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, val = line.split('=', 1)
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in '"\'':
+            val = val[1:-1]
+        values[key.strip()] = val
+    return values
+
+
+# Settings saved from the dashboard live in .env. Load them before anything
+# below reads the environment. Empty values are skipped so defaults still apply.
+for _key, _value in _read_env_file(ENV_PATH).items():
+    if _value != '':
+        os.environ[_key] = _value
+
+
+def _flag(name, default=False):
+    """Read an on/off environment variable."""
+    value = os.environ.get(name, '').strip().lower()
+    if value in ('1', 'true', 'yes', 'on'):
+        return True
+    if value in ('0', 'false', 'no', 'off'):
+        return False
+    return default
+
+
+def _is_set(value):
+    """True for a real setting. Empty text and .env.example placeholders do not count."""
+    text = str(value or '').strip().lower()
+    if not text:
+        return False
+    return not (text.startswith('your_') or text.startswith('your-')
+                or text.endswith('_here') or 'your/webhook/url' in text)
+
+
+def demo_mode():
+    """Read-only demo mode.
+
+    On when DEMO_MODE=true, and by default on a hosted demo (Render sets
+    RENDER). In demo mode nothing can be changed, deleted, sent or fetched
+    from LinkedIn. Set DEMO_MODE=false to turn it off on your own server.
+    """
+    if 'DEMO_MODE' in app.config:
+        return bool(app.config['DEMO_MODE'])
+    return _flag('DEMO_MODE', default=bool(os.environ.get('RENDER')))
+
+
+def _logo_path():
+    return str(ASSETS_DIR / 'logo.png')
 
 
 def _ensure_demo_data():
-    """Seed a bundled sample report so a fresh/hosted deploy is never blank.
+    """Copy the bundled sample report into the output folder when it has no report.
 
-    Runs when the output directory has no report JSON yet (e.g. a new clone or
-    a cloud deploy with no LinkedIn token). Generating real reports still works
-    normally once a LINKEDIN_ACCESS_TOKEN is provided.
+    This is what makes a fresh clone or a hosted demo show something right
+    away. The sample is made-up data. Real reports work as usual once a
+    LinkedIn token is saved or a CSV file is imported.
+    Returns the sample report name when it was copied, else None.
     """
-    import shutil
     try:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         has_report = any(f.suffix == '.json' for f in OUTPUT_DIR.iterdir() if f.is_file())
         demo = SAMPLES_DIR / 'demo_report.json'
         if not has_report and demo.is_file():
-            shutil.copy2(demo, OUTPUT_DIR / 'report_data_demo.json')
-            logging.getLogger(__name__).info('Seeded demo report (empty output dir).')
-    except Exception as exc:  # never block startup on seeding
-        logging.getLogger(__name__).warning('Demo-data seed skipped: %s', exc)
+            shutil.copy2(demo, OUTPUT_DIR / f'{DEMO_REPORT_NAME}.json')
+            logging.getLogger(__name__).info('Loaded the bundled sample report.')
+            return DEMO_REPORT_NAME
+    except Exception as exc:  # never block startup on this
+        logging.getLogger(__name__).warning('Sample report not loaded: %s', exc)
+    return None
 
 
 _ensure_demo_data()
 
 app = Flask(__name__, template_folder=str(BASE_DIR / 'templates'),
             static_folder=str(BASE_DIR / 'static'))
-app.secret_key = os.urandom(24)
+app.secret_key = os.environ.get('FLASK_SECRET_KEY') or secrets.token_hex(32)
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024  # uploads: 8 MB is plenty for a CSV
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# In-memory job tracking
+# Kept in memory only (cleared on restart)
 _jobs = {}
-
-# In-memory insights cache
 _insights_cache = {}
-
-# In-memory notification center
 _notifications = []
-
-# In-memory report comments
-_comments = {}
-
-# In-memory report versions
-_versions = {}
-
-# In-memory account profiles
-_account_profiles = []
-
-# Undo stack
 _undo_stack = []
+_report_cache = {}
+
+# Saved to data/dashboard_state.json so they survive a restart
+_comments = {}
+_versions = {}
+_account_profiles = []
+_schedules = []
+_alerts = []
+_activity_log = []
+_favorites = set()
+_notes = {}
+_shared_links = {}
+
+_state_lock = threading.Lock()
+_deck_lock = threading.Lock()
+
+
+def _state_snapshot():
+    return {
+        'comments': _comments, 'versions': _versions, 'profiles': _account_profiles,
+        'schedules': _schedules, 'alerts': _alerts, 'activity': _activity_log,
+        'favorites': sorted(_favorites), 'notes': _notes, 'shared_links': _shared_links,
+    }
+
+
+def _save_state():
+    """Write schedules, alerts, notes and the rest to disk. Never raises."""
+    if demo_mode():
+        return False
+    try:
+        with _state_lock:
+            STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATE_PATH.with_name(STATE_PATH.name + '.tmp')
+            tmp.write_text(json.dumps(_state_snapshot(), indent=2, default=str), encoding='utf-8')
+            os.replace(tmp, STATE_PATH)
+        return True
+    except Exception as exc:
+        logger.warning('Could not save dashboard state: %s', exc)
+        return False
+
+
+def _reset_state():
+    """Forget everything kept in memory (used by tests)."""
+    for box in (_comments, _versions, _notes, _shared_links, _jobs, _insights_cache, _report_cache):
+        box.clear()
+    for box in (_account_profiles, _schedules, _alerts, _activity_log, _notifications, _undo_stack):
+        del box[:]
+    _favorites.clear()
+
+
+def _load_state():
+    """Read the saved state back. Returns True when a state file was loaded."""
+    try:
+        saved = json.loads(STATE_PATH.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(saved, dict):
+        return False
+    for box, key in ((_comments, 'comments'), (_versions, 'versions'),
+                     (_notes, 'notes'), (_shared_links, 'shared_links')):
+        box.clear()
+        if isinstance(saved.get(key), dict):
+            box.update(saved[key])
+    for box, key in ((_account_profiles, 'profiles'), (_schedules, 'schedules'),
+                     (_alerts, 'alerts'), (_activity_log, 'activity')):
+        del box[:]
+        if isinstance(saved.get(key), list):
+            box.extend(item for item in saved[key] if isinstance(item, dict))
+    _favorites.clear()
+    if isinstance(saved.get('favorites'), list):
+        _favorites.update(str(name) for name in saved['favorites'])
+    return True
+
+
+_load_state()
+
 
 def _add_notification(title, detail='', ntype='info'):
     _notifications.insert(0, {
@@ -93,41 +241,181 @@ def _add_notification(title, detail='', ntype='info'):
         _notifications.pop()
 
 
-# ─── Helpers ─────────────────────────────────────────────────────────────────
+# --- Request guards and error pages ------------------------------------------
+
+_SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 _.()\-]{0,180}$')
+
+DEMO_MESSAGE = 'This is a read-only demo. Run the app on your own computer to do this.'
+# Harmless writes that stay open in demo mode.
+_DEMO_OPEN_WRITES = {'mark_notifications_read', 'clear_notifications'}
+# GET routes that write files, call LinkedIn or show settings.
+_DEMO_BLOCKED_READS = {'test_linkedin', 'api_list_campaigns', 'regenerate_from_data',
+                       'export_pdf', 'export_settings'}
+_WRITE_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
+
+
+def _safe_report_name(name):
+    """Return the name when it is safe to use in a file path, else None."""
+    text = str(name or '')
+    if not _SAFE_NAME.match(text) or '..' in text:
+        return None
+    return text
+
+
+def _wants_json():
+    return request.path.startswith('/api/')
+
+
+def _body():
+    """The JSON body of a request as a dict. Missing or broken JSON gives {}."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+@app.before_request
+def _guard_request():
+    # 1. Report and file names go into file paths, so only plain names pass.
+    args = request.view_args or {}
+    for key in ('report_name', 'filename'):
+        if key in args and _safe_report_name(args[key]) is None:
+            if _wants_json():
+                return jsonify({'ok': False, 'error': 'not found',
+                                'message': 'That report name is not valid.'}), 404
+            flash('Report not found.', 'error')
+            return redirect(url_for('dashboard'))
+
+    writing = request.method in _WRITE_METHODS
+
+    # 2. A page on another site must not be able to post to this app.
+    origin = request.headers.get('Origin')
+    if writing and origin and origin != 'null':
+        own_hosts = {request.host, request.headers.get('X-Forwarded-Host', '')}
+        if origin.split('://', 1)[-1].rstrip('/') not in own_hosts:
+            return jsonify({'ok': False, 'error': 'Cross-site requests are not allowed.'}), 403
+
+    # 3. The hosted demo is read-only.
+    if demo_mode():
+        blocked_write = writing and request.endpoint not in _DEMO_OPEN_WRITES
+        if blocked_write or request.endpoint in _DEMO_BLOCKED_READS:
+            if _wants_json():
+                return jsonify({'ok': False, 'demo': True, 'error': DEMO_MESSAGE,
+                                'message': DEMO_MESSAGE}), 403
+            flash(DEMO_MESSAGE, 'error')
+            return redirect(request.path if blocked_write else url_for('dashboard'))
+    return None
+
+
+@app.after_request
+def _after_request(response):
+    if request.method in _WRITE_METHODS and response.status_code < 400:
+        _save_state()
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    return response
+
+
+@app.context_processor
+def _template_globals():
+    return {'demo_mode': demo_mode(), 'app_version': APP_VERSION}
+
+
+@app.errorhandler(404)
+def _not_found(error):
+    if _wants_json():
+        return jsonify({'ok': False, 'error': 'not found'}), 404
+    return render_template('error.html', code=404,
+                           message='That page does not exist.'), 404
+
+
+@app.errorhandler(413)
+def _too_large(error):
+    message = 'That file is too large. The limit is 8 MB.'
+    if _wants_json():
+        return jsonify({'ok': False, 'error': message}), 413
+    flash(message, 'error')
+    return redirect(url_for('import_data'))
+
+
+@app.errorhandler(Exception)
+def _server_error(error):
+    if isinstance(error, HTTPException):
+        return error
+    logger.exception('Unhandled error on %s', request.path)
+    if app.debug and not demo_mode():
+        raise error
+    message = 'Something went wrong on the server. The details are in the server log.'
+    if _wants_json():
+        return jsonify({'ok': False, 'error': message, 'message': message}), 500
+    return render_template('error.html', code=500, message=message), 500
+
+
+# --- Helpers -----------------------------------------------------------------
 
 def _load_env():
-    values = {}
-    if ENV_PATH.is_file():
-        for line in ENV_PATH.read_text().splitlines():
-            line = line.strip()
-            if '=' in line and not line.startswith('#'):
-                key, val = line.split('=', 1)
-                values[key.strip()] = val.strip()
-    return values
+    return _read_env_file(ENV_PATH)
+
+
+SETTINGS_SECTIONS = [
+    ("# LinkedIn API Credentials", [
+        'LINKEDIN_ACCESS_TOKEN', 'LINKEDIN_ACCOUNT_ID',
+        'LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET', 'LINKEDIN_REFRESH_TOKEN',
+        'LINKEDIN_API_VERSION']),
+    ("# AI Insights", [
+        'AI_INSIGHTS_ENABLED', 'AI_PROVIDER', 'OLLAMA_ENABLED', 'OLLAMA_MODEL',
+        'OLLAMA_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL',
+        'OPENAI_API_KEY', 'OPENAI_MODEL']),
+    ("# Email Delivery", [
+        'EMAIL_SMTP_HOST', 'EMAIL_SMTP_PORT', 'EMAIL_SENDER', 'EMAIL_PASSWORD',
+        'REPORT_RECIPIENTS']),
+    ("# Slack", ['SLACK_WEBHOOK_URL']),
+    ("# Branding", ['BRAND_NAME', 'COMPANY_NAME', 'THEME', 'REPORT_FOOTER']),
+    ("# Report Options", ['PDF_EXPORT', 'SLIDE_FOOTER_ENABLED']),
+    ("# Webhook Security", ['WEBHOOK_API_KEY']),
+]
+SETTINGS_KEYS = [key for _, keys in SETTINGS_SECTIONS for key in keys]
+SECRET_SETTINGS = {'LINKEDIN_ACCESS_TOKEN', 'LINKEDIN_CLIENT_SECRET', 'LINKEDIN_REFRESH_TOKEN',
+                   'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'EMAIL_PASSWORD', 'WEBHOOK_API_KEY'}
+# Settings always written to .env, even when empty (the old file layout).
+_ALWAYS_WRITTEN = {
+    'LINKEDIN_ACCESS_TOKEN', 'LINKEDIN_ACCOUNT_ID', 'LINKEDIN_CLIENT_ID',
+    'LINKEDIN_CLIENT_SECRET', 'LINKEDIN_REFRESH_TOKEN', 'ANTHROPIC_API_KEY',
+    'OPENAI_API_KEY', 'EMAIL_SENDER', 'EMAIL_PASSWORD', 'REPORT_RECIPIENTS',
+    'SLACK_WEBHOOK_URL', 'COMPANY_NAME', 'WEBHOOK_API_KEY',
+}
+
+
+def _clean_setting(value):
+    """One line of text. Line breaks would add extra settings to the file."""
+    return str('' if value is None else value).replace('\r', ' ').replace('\n', ' ').strip()
 
 
 def _save_env(values):
-    sections = [
-        ("# LinkedIn API Credentials", [
-            'LINKEDIN_ACCESS_TOKEN', 'LINKEDIN_ACCOUNT_ID',
-            'LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET', 'LINKEDIN_REFRESH_TOKEN']),
-        ("# AI Insights", [
-            'AI_INSIGHTS_ENABLED', 'OLLAMA_ENABLED', 'OLLAMA_MODEL', 'OLLAMA_BASE_URL',
-            'ANTHROPIC_API_KEY', 'OPENAI_API_KEY']),
-        ("# Email Delivery", [
-            'EMAIL_SMTP_HOST', 'EMAIL_SMTP_PORT', 'EMAIL_SENDER', 'EMAIL_PASSWORD',
-            'REPORT_RECIPIENTS']),
-        ("# Slack", ['SLACK_WEBHOOK_URL']),
-        ("# Branding", ['BRAND_NAME', 'COMPANY_NAME', 'THEME']),
-        ("# Webhook Security", ['WEBHOOK_API_KEY']),
-    ]
+    """Write settings to .env. Settings this page does not know are kept."""
     lines = []
-    for header, keys in sections:
+    for header, keys in SETTINGS_SECTIONS:
         lines.append(header)
         for k in keys:
-            lines.append(f"{k}={values.get(k, '')}")
+            value = _clean_setting(values.get(k, ''))
+            if value or k in _ALWAYS_WRITTEN:
+                lines.append(f"{k}={value}")
         lines.append("")
-    ENV_PATH.write_text('\n'.join(lines))
+    extra = [(k, _clean_setting(v)) for k, v in values.items()
+             if k not in SETTINGS_KEYS and re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', str(k))]
+    if extra:
+        lines.append("# Other settings")
+        for k, v in extra:
+            lines.append(f"{k}={v}")
+        lines.append("")
+    ENV_PATH.write_text('\n'.join(lines), encoding='utf-8')
+
+
+def _apply_env(values):
+    """Make saved settings take effect in this running app."""
+    for k in SETTINGS_KEYS:
+        value = _clean_setting(values.get(k, ''))
+        if value:
+            os.environ[k] = value
+        else:
+            os.environ.pop(k, None)
 
 
 def _get_reports_list():
@@ -136,7 +424,8 @@ def _get_reports_list():
         return reports
     groups = {}
     for f in OUTPUT_DIR.iterdir():
-        if f.is_file() and f.suffix in ('.pptx', '.json', '.html', '.pdf'):
+        if (f.is_file() and f.suffix in ('.pptx', '.json', '.html', '.pdf')
+                and _safe_report_name(f.stem)):
             stem = f.stem
             if stem not in groups:
                 groups[stem] = {'name': stem, 'files': {}, 'mtime': 0}
@@ -147,62 +436,74 @@ def _get_reports_list():
         if '.pptx' in grp['files'] or '.json' in grp['files']:
             grp['date'] = datetime.fromtimestamp(grp['mtime']).strftime('%d %b %Y, %I:%M %p')
             grp['timestamp'] = grp['mtime']
-            json_file = grp['files'].get('.json')
-            if json_file:
-                try:
-                    data = json.loads((OUTPUT_DIR / json_file).read_text())
-                    camps = data.get('campaigns', [])
-                    grp['campaign_count'] = len(camps)
-                    grp['total_impressions'] = sum(c.get('impressions', 0) or 0 for c in camps)
-                    grp['total_clicks'] = sum(c.get('clicks', 0) or 0 for c in camps)
-                    grp['total_spend'] = sum(float(c.get('cost_usd', 0) or 0) for c in camps)
-                    total_eng = sum(c.get('engagements', 0) or 0 for c in camps)
-                    grp['total_engagements'] = total_eng
-                    grp['overall_ctr'] = round(
-                        (grp['total_clicks'] / grp['total_impressions'] * 100)
-                        if grp['total_impressions'] else 0, 2)
-                except Exception:
-                    grp['campaign_count'] = '?'
+            grp.update({'campaign_count': '?', 'total_impressions': 0, 'total_clicks': 0,
+                        'total_spend': 0.0, 'total_engagements': 0, 'overall_ctr': 0.0,
+                        'is_sample': False, 'account_name': ''})
+            if '.json' in grp['files']:
+                data = _load_report(stem)
+                if data is not None:
+                    totals = aggregate(data['campaigns'])
+                    grp['campaign_count'] = len(data['campaigns'])
+                    grp['total_impressions'] = totals['total_imp']
+                    grp['total_clicks'] = totals['total_clicks']
+                    grp['total_spend'] = totals['total_spend']
+                    grp['total_engagements'] = totals['total_eng']
+                    grp['overall_ctr'] = round(totals['overall_ctr'], 2)
+                    grp['is_sample'] = bool(data.get('is_sample_data'))
+                    grp['account_name'] = data.get('account_name', '')
             reports.append(grp)
 
     reports.sort(key=lambda x: x['timestamp'], reverse=True)
     return reports
 
 
-def _get_report_data(report_name):
-    json_path = OUTPUT_DIR / f"{report_name}.json"
-    if not json_path.is_file():
+def _load_report(report_name):
+    """A saved report with every metric cleaned and worked out again.
+
+    Ratios that cannot be worked out (for example CTR with no impressions)
+    are None here. Returns None when the report is missing or unreadable.
+    """
+    name = _safe_report_name(report_name)
+    if not name:
         return None
+    path = OUTPUT_DIR / f"{name}.json"
     try:
-        return json.loads(json_path.read_text())
-    except Exception:
+        stat = path.stat()
+    except OSError:
         return None
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _report_cache.get(name)
+    if cached and cached[0] == key:
+        return cached[1]
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    report = normalize_report(raw)
+    _report_cache[name] = (key, report)
+    return report
+
+
+def _get_report_data(report_name):
+    """A saved report ready for pages and charts.
+
+    Same as _load_report, but ratios that could not be worked out are 0 and
+    each campaign carries "<ratio>_available" flags, so a page can print
+    N/A instead of a misleading zero.
+    """
+    report = _load_report(report_name)
+    if report is None:
+        return None
+    data = dict(report)
+    data['campaigns'] = display_campaigns(report['campaigns'])
+    return data
 
 
 def _aggregate_campaigns(campaigns):
-    total_imp = sum(c.get('impressions', 0) or 0 for c in campaigns)
-    total_clicks = sum(c.get('clicks', 0) or 0 for c in campaigns)
-    total_spend = sum(float(c.get('cost_usd', 0) or 0) for c in campaigns)
-    total_eng = sum(c.get('engagements', 0) or 0 for c in campaigns)
-    total_likes = sum(c.get('likes', 0) or 0 for c in campaigns)
-    total_comments = sum(c.get('comments', 0) or 0 for c in campaigns)
-    total_shares = sum(c.get('shares', 0) or 0 for c in campaigns)
-    total_video = sum(c.get('video_views', 0) or 0 for c in campaigns)
-    total_leads = sum((c.get('oneClickLeads', 0) or c.get('one_click_leads', 0) or 0) for c in campaigns)
-    total_viral = sum(c.get('viral_impressions', 0) or 0 for c in campaigns)
-    overall_ctr = (total_clicks / total_imp * 100) if total_imp else 0
-    overall_cpc = (total_spend / total_clicks) if total_clicks else 0
-    overall_cpm = (total_spend / total_imp * 1000) if total_imp else 0
-    eng_rate = (total_eng / total_imp * 100) if total_imp else 0
-    return {
-        'total_imp': total_imp, 'total_clicks': total_clicks,
-        'total_spend': total_spend, 'total_eng': total_eng,
-        'total_likes': total_likes, 'total_comments': total_comments,
-        'total_shares': total_shares, 'total_video': total_video,
-        'total_leads': total_leads, 'total_viral': total_viral,
-        'overall_ctr': overall_ctr, 'overall_cpc': overall_cpc,
-        'overall_cpm': overall_cpm, 'eng_rate': eng_rate,
-    }
+    """Totals and overall ratios, always from the summed raw counts."""
+    return aggregate(campaigns)
 
 
 def _get_latest_report_data():
@@ -215,42 +516,54 @@ def _get_latest_report_data():
     return None, None
 
 
-def _get_trend_data_from_reports():
-    """Build trend data from all report JSON files."""
-    reports = _get_reports_list()
-    trends = []
-    for r in reversed(reports[:20]):  # Last 20, oldest first
-        json_file = r['files'].get('.json')
-        if not json_file:
-            continue
+def _report_as_of(data, fallback_timestamp):
+    """The date a report's figures run up to."""
+    text = str((data or {}).get('report_date') or '').strip()
+    for pattern in ('%d-%m-%Y', '%Y-%m-%d', '%d/%m/%Y'):
         try:
-            data = json.loads((OUTPUT_DIR / json_file).read_text())
-            camps = data.get('campaigns', [])
-            imp = sum(c.get('impressions', 0) or 0 for c in camps)
-            clicks = sum(c.get('clicks', 0) or 0 for c in camps)
-            spend = sum(float(c.get('cost_usd', 0) or 0) for c in camps)
-            ctr = (clicks / imp * 100) if imp else 0
-            trends.append({
-                'label': r.get('date', r['name'])[:12],
-                'impressions': imp,
-                'clicks': clicks,
-                'spend': round(spend, 2),
-                'ctr': round(ctr, 2),
-                'campaigns': len(camps),
-            })
-        except Exception:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
             continue
-    return trends
+    return datetime.fromtimestamp(fallback_timestamp).date()
 
 
-# ─── Routes: Dashboard ──────────────────────────────────────────────────────
+def _get_trend_data_from_reports():
+    """One row per saved report, oldest first (last 20 reports)."""
+    rows = []
+    for r in _get_reports_list():
+        if '.json' not in r['files']:
+            continue
+        data = _load_report(r['name'])
+        if data is None:
+            continue
+        totals = aggregate(data['campaigns'])
+        as_of = _report_as_of(data, r['timestamp'])
+        rows.append({
+            'label': as_of.strftime('%d %b %Y'),
+            'date': as_of.isoformat(),
+            'name': r['name'],
+            'impressions': totals['total_imp'],
+            'clicks': totals['total_clicks'],
+            'spend': round(totals['total_spend'], 2),
+            'ctr': round(totals['overall_ctr'], 2),
+            'campaigns': len(data['campaigns']),
+            '_order': (as_of.isoformat(), r['timestamp']),
+        })
+    rows.sort(key=lambda row: row['_order'])
+    rows = rows[-20:]
+    for row in rows:
+        del row['_order']
+    return rows
+
+
+# --- Routes: Dashboard -------------------------------------------------------
 
 @app.route('/')
 def dashboard():
     reports = _get_reports_list()
     env = _load_env()
-    has_token = bool(env.get('LINKEDIN_ACCESS_TOKEN'))
-    has_account = bool(env.get('LINKEDIN_ACCOUNT_ID'))
+    has_token = _is_set(env.get('LINKEDIN_ACCESS_TOKEN'))
+    has_account = _is_set(env.get('LINKEDIN_ACCOUNT_ID'))
 
     # Get latest report KPIs
     latest_meta, latest_data = _get_latest_report_data()
@@ -266,7 +579,8 @@ def dashboard():
             key=lambda c: c.get('ctr', 0) or 0, reverse=True
         )
         top_campaigns = sorted_by_ctr[:3]
-        bottom_campaigns = sorted_by_ctr[-3:][::-1] if len(sorted_by_ctr) > 3 else []
+        # The lowest ones, never repeating a campaign already shown as a top performer.
+        bottom_campaigns = sorted_by_ctr[3:][-3:][::-1]
 
     # Period-over-period: compare with second-latest report
     if len(reports) >= 2:
@@ -289,7 +603,419 @@ def dashboard():
                            trends=trends, needs_onboarding=needs_onboarding)
 
 
-# ─── Routes: Report Generation ──────────────────────────────────────────────
+# --- Routes: Report Generation -----------------------------------------------
+
+def _period_from_form(date_range, start_text='', end_text='', today=None):
+    """Turn the date range picked on the form into (start, end) dates.
+
+    start is None for "all time", which means "since each campaign began".
+    Raises ValueError with a plain message for a bad custom range.
+    """
+    today = today or date.today()
+
+    def parse(text):
+        try:
+            return datetime.strptime(str(text or '').strip(), '%Y-%m-%d').date()
+        except ValueError:
+            return None
+
+    if date_range == 'custom':
+        start, end = parse(start_text), parse(end_text)
+        if not start or not end:
+            raise ValueError('Pick both a start date and an end date for a custom range.')
+        if start > end:
+            raise ValueError('The start date is after the end date.')
+        if start > today:
+            raise ValueError('The start date is in the future.')
+        return start, min(end, today)
+    if date_range == 'last_7':
+        return today - timedelta(days=6), today
+    if date_range == 'last_30':
+        return today - timedelta(days=29), today
+    if date_range == 'last_90':
+        return today - timedelta(days=89), today
+    first_of_month = today.replace(day=1)
+    if date_range == 'this_month':
+        return first_of_month, today
+    if date_range == 'last_month':
+        last_day = first_of_month - timedelta(days=1)
+        return last_day.replace(day=1), last_day
+    if date_range == 'this_quarter':
+        return date(today.year, 3 * ((today.month - 1) // 3) + 1, 1), today
+    return None, today
+
+
+def _safe_base_name(title, fallback=''):
+    """A file-safe report name made from a title. Returns fallback when nothing usable is left."""
+    name = ''.join(ch for ch in str(title or '')
+                   if ch.isascii() and (ch.isalnum() or ch in ' _-')).strip()
+    name = name.replace(' ', '_')[:120]
+    return name if _safe_report_name(name) else fallback
+
+
+def _unique_base_name(name):
+    """Add _2, _3 ... when a report with this name already exists."""
+    if not (OUTPUT_DIR / f'{name}.json').exists():
+        return name
+    number = 2
+    while (OUTPUT_DIR / f'{name}_{number}.json').exists():
+        number += 1
+    return f'{name}_{number}'
+
+
+def _new_job(message='Starting report generation...'):
+    job_id = f"job_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
+    _jobs[job_id] = {
+        'status': 'running', 'progress': 0, 'message': message,
+        'output_pptx': None, 'output_html': None, 'error': None, 'warnings': [],
+        'started': datetime.now().strftime('%I:%M %p'),
+    }
+    return job_id
+
+
+def _build_deck(report_name, include_ai=None, force=False):
+    """Build the PowerPoint for a saved report and return its path.
+
+    Does nothing when the file is already there, unless force is True.
+    """
+    json_path = OUTPUT_DIR / f'{report_name}.json'
+    pptx_path = OUTPUT_DIR / f'{report_name}.pptx'
+    with _deck_lock:
+        if pptx_path.is_file() and not force:
+            return pptx_path
+        from src.report_generator import generate_report
+        generate_report(str(json_path), str(pptx_path), logo_path=_logo_path(),
+                        include_ai=include_ai)
+    return pptx_path
+
+
+_EMAIL_RE = re.compile(r'^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$')
+
+
+def _send_report_email(report_name, data, recipients_text, subject=None):
+    """Email a report. Returns (ok, message) and never raises."""
+    recipients = [r for r in re.split(r'[,;\s]+', str(recipients_text or '')) if r]
+    if not recipients:
+        return False, 'No recipients given.'
+    bad = [r for r in recipients if not _EMAIL_RE.match(r)]
+    if bad:
+        return False, 'These do not look like email addresses: ' + ', '.join(bad[:3])
+    if not (_is_set(os.environ.get('EMAIL_SENDER')) and _is_set(os.environ.get('EMAIL_PASSWORD'))):
+        return False, ('Email is not set up. Add the sender address and its app password '
+                       'under Settings, then try again.')
+    try:
+        from src.email_sender import send_report_email, format_report_email_body
+        attachments = []
+        pptx = OUTPUT_DIR / f"{report_name}.pptx"
+        if pptx.is_file():
+            attachments.append(str(pptx))
+        ok = send_report_email(
+            recipient_emails=recipients,
+            subject=subject or f"LinkedIn Campaign Report - {report_name}",
+            body_html=format_report_email_body(data),
+            attachment_paths=attachments,
+        )
+    except Exception as exc:
+        logger.warning("Email failed: %s", exc)
+        return False, f'The email could not be sent: {exc}'
+    if not ok:
+        return False, 'The email could not be sent. Check the email settings and the server log.'
+    return True, f'Report sent to {len(recipients)} recipient(s).'
+
+
+# Alert metric -> (key in the totals, label, how to print a value)
+ALERT_METRICS = {
+    'ctr': ('overall_ctr', 'CTR', '{:.2f}%'),
+    'cpc': ('overall_cpc', 'CPC', '${:.2f}'),
+    'cpm': ('overall_cpm', 'CPM', '${:.2f}'),
+    'spend': ('total_spend', 'Total spend', '${:,.2f}'),
+    'impressions': ('total_imp', 'Impressions', '{:,.0f}'),
+    'clicks': ('total_clicks', 'Clicks', '{:,.0f}'),
+    'engagements': ('total_eng', 'Engagements', '{:,.0f}'),
+    'eng_rate': ('eng_rate', 'Engagement rate', '{:.2f}%'),
+}
+ALERT_CONDITIONS = ('below', 'above', 'changes_by')
+
+
+def _check_alert(alert, totals, previous_totals=None):
+    """Return a sentence when the alert fires for these totals, else None."""
+    spec = ALERT_METRICS.get(alert.get('metric'))
+    if not spec:
+        return None
+    key, label, pattern = spec
+    try:
+        value = float(totals.get(key) or 0)
+        threshold = float(alert.get('threshold') or 0)
+    except (TypeError, ValueError):
+        return None
+    condition = alert.get('condition')
+    if condition == 'below' and value < threshold:
+        return f'{label} is {pattern.format(value)}, below {pattern.format(threshold)}.'
+    if condition == 'above' and value > threshold:
+        return f'{label} is {pattern.format(value)}, above {pattern.format(threshold)}.'
+    if condition == 'changes_by' and previous_totals:
+        before = float(previous_totals.get(key) or 0)
+        if before:
+            change = (value - before) / before * 100
+            if abs(change) > threshold:
+                return (f'{label} changed by {change:+.1f}% against the previous report '
+                        f'(limit {threshold:g}%).')
+    return None
+
+
+def _evaluate_alerts(report_name, only=None):
+    """Check alerts against a report. Returns the sentences of the alerts that fired."""
+    data = _load_report(report_name)
+    if data is None:
+        return []
+    totals = aggregate(data['campaigns'])
+    previous_totals = None
+    names = [r['name'] for r in _get_reports_list() if '.json' in r['files']]
+    if report_name in names:
+        for older in names[names.index(report_name) + 1:]:
+            older_data = _load_report(older)
+            if older_data and older_data['campaigns']:
+                previous_totals = aggregate(older_data['campaigns'])
+                break
+    fired = []
+    for alert in (only if only is not None else _alerts):
+        if not alert.get('enabled', True):
+            continue
+        sentence = _check_alert(alert, totals, previous_totals)
+        if not sentence:
+            continue
+        alert['last_triggered'] = datetime.now().strftime('%d %b %Y, %I:%M %p')
+        alert['last_message'] = sentence
+        _add_notification(f"Alert: {alert.get('name', 'Unnamed Alert')}",
+                          f'{sentence} Report: {report_name}', 'warning')
+        fired.append(sentence)
+        if alert.get('notify_email'):
+            ok, message = _send_report_email(
+                report_name, _get_report_data(report_name), alert['notify_email'],
+                subject=f"LinkedIn alert: {alert.get('name', 'Unnamed Alert')}")
+            if not ok:
+                logger.info('Alert email not sent: %s', message)
+        if alert.get('notify_slack') and _is_set(os.environ.get('SLACK_WEBHOOK_URL')):
+            try:
+                from src.slack_notifier import send_slack_notification
+                send_slack_notification(_get_report_data(report_name))
+            except Exception as exc:
+                logger.info('Alert Slack message not sent: %s', exc)
+    return fired
+
+
+def _publish_report(base_name, data, do_html=False, include_ai=None, emails='',
+                    job=None, kind='full_generate'):
+    """Save a new report and do everything that follows: the PowerPoint, the
+    HTML page, history, email, the activity log, versions and alerts.
+    Returns a list of warnings (things that did not work but did not stop it).
+    """
+    def step(message, progress):
+        if job is not None:
+            job['message'] = message
+            job['progress'] = progress
+
+    warnings = []
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    json_path = OUTPUT_DIR / f'{base_name}.json'
+    json_path.write_text(json.dumps(data, indent=2, default=str), encoding='utf-8')
+    _report_cache.pop(base_name, None)
+    _insights_cache.pop(base_name, None)
+    view = _get_report_data(base_name)
+    if view is None or not view['campaigns']:
+        json_path.unlink(missing_ok=True)
+        raise ValueError('This report has no campaigns, so there is nothing to show.')
+
+    step('Building the PowerPoint...', 55)
+    pptx_path = _build_deck(base_name, include_ai=include_ai, force=True)
+    if job is not None:
+        job['output_pptx'] = pptx_path.name
+
+    if do_html:
+        step('Building the HTML report...', 75)
+        try:
+            from src.html_report import generate_html_report
+            generate_html_report(view, str(OUTPUT_DIR / f'{base_name}.html'))
+            if job is not None:
+                job['output_html'] = f'{base_name}.html'
+        except Exception as exc:
+            logger.warning("HTML report failed: %s", exc)
+            warnings.append(f'The HTML report could not be made: {exc}')
+
+    try:
+        from src.data_store import DataStore
+        DataStore(os.environ.get('DATA_STORE_PATH') or 'data/reports.db').save_report(view)
+    except Exception as exc:
+        logger.warning("DataStore save failed: %s", exc)
+
+    if str(emails or '').strip():
+        step('Sending the email...', 90)
+        ok, message = _send_report_email(
+            base_name, view, emails,
+            subject=f"LinkedIn Campaign Report - {view.get('report_date', '')}")
+        if not ok:
+            warnings.append(message)
+
+    _log_activity('Report generated', base_name)
+    _versions.setdefault(base_name, []).append({
+        'version': len(_versions.get(base_name, [])) + 1,
+        'time': datetime.now().strftime('%d %b %Y, %I:%M %p'),
+        'campaigns': len(view['campaigns']),
+        'type': kind,
+    })
+    _evaluate_alerts(base_name)
+    _save_state()
+    return warnings
+
+
+def _run_report_job(jid, opts):
+    """Fetch data from LinkedIn and build a report. Runs in a background thread."""
+    job = _jobs[jid]
+    try:
+        job['message'] = 'Connecting to LinkedIn API...'
+        job['progress'] = 10
+        from src.linkedin_client import LinkedInClient
+        client = LinkedInClient(access_token=opts['token'], account_id=opts['account_id'])
+
+        job['message'] = 'Resolving campaigns...'
+        job['progress'] = 20
+        campaign_ids = client.get_campaign_ids(opts.get('campaigns') or 'active')
+        if not campaign_ids:
+            job['status'] = 'error'
+            job['error'] = 'No campaigns found.'
+            job['message'] = 'Error: No campaigns found.'
+            return
+
+        job['message'] = f'Fetching data for {len(campaign_ids)} campaigns...'
+        job['progress'] = 30
+
+        def progress(message):
+            job['message'] = str(message).strip()[:200]
+
+        data = client.fetch_all_campaign_data(
+            campaign_ids, progress_callback=progress,
+            start_date=opts.get('start'), end_date=opts.get('end'))
+        if not data or not data.get('campaigns'):
+            job['status'] = 'error'
+            job['error'] = 'LinkedIn returned no data for these campaigns.'
+            job['message'] = 'Error: ' + job['error']
+            return
+
+        granularity = opts.get('granularity') or 'monthly'
+        regroup_trends(data['campaigns'], granularity)
+        data['trend_granularity'] = granularity
+
+        ts = datetime.now().strftime('%d-%m-%Y_%H-%M-%S')
+        base_name = _safe_base_name(opts.get('title'), f'LinkedIn_Report_{ts}')
+        warnings = _publish_report(
+            base_name, data, do_html=bool(opts.get('do_html')),
+            include_ai=bool(opts.get('do_ai')), emails=opts.get('emails', ''), job=job)
+
+        job['warnings'] = warnings
+        job['status'] = 'done'
+        job['progress'] = 100
+        job['message'] = 'Report generated successfully!'
+        if warnings:
+            job['message'] += ' Note: ' + ' '.join(warnings)
+        job['report_name'] = base_name
+    except Exception as e:
+        job['status'] = 'error'
+        job['error'] = str(e)
+        job['message'] = f'Error: {e}'
+        logger.exception("Report generation failed")
+
+
+# --- Schedules ---------------------------------------------------------------
+
+def _schedule_due(schedule, now):
+    """True when this schedule should run at `now`."""
+    if not schedule.get('enabled'):
+        return False
+    try:
+        hour, minute = [int(part) for part in str(schedule.get('time') or '09:00').split(':')[:2]]
+        slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    except ValueError:
+        return False
+    if now < slot:
+        return False
+    frequency = schedule.get('frequency', 'weekly')
+    weekday = str(schedule.get('day') or 'monday').lower()
+    if frequency in ('weekly', 'biweekly', 'monthly') and now.strftime('%A').lower() != weekday:
+        return False
+    if frequency == 'monthly' and now.day > 7:
+        return False  # monthly means the first chosen weekday of the month
+    last = schedule.get('last_run_at')
+    if last:
+        try:
+            last_dt = datetime.fromisoformat(last)
+        except ValueError:
+            last_dt = None
+        if last_dt:
+            if last_dt >= slot:
+                return False
+            if frequency == 'biweekly' and slot - last_dt < timedelta(days=13):
+                return False
+    return True
+
+
+def _run_due_schedules(now=None, runner=None):
+    """Run every schedule that is due. Returns the ids of the jobs started."""
+    now = now or datetime.now()
+    started = []
+    changed = False
+    for schedule in list(_schedules):
+        if not _schedule_due(schedule, now):
+            continue
+        changed = True
+        schedule['last_run_at'] = now.isoformat(timespec='seconds')
+        schedule['last_run'] = now.strftime('%d %b %Y, %I:%M %p')
+        env = _load_env()
+        token = env.get('LINKEDIN_ACCESS_TOKEN') or os.environ.get('LINKEDIN_ACCESS_TOKEN', '')
+        account = env.get('LINKEDIN_ACCOUNT_ID') or os.environ.get('LINKEDIN_ACCOUNT_ID', '')
+        if not (_is_set(token) and _is_set(account)):
+            schedule['last_status'] = ('Skipped: save a LinkedIn access token and account ID '
+                                       'in Settings first.')
+            continue
+        job_id = _new_job('Starting scheduled report...')
+        name = _safe_base_name(schedule.get('name'), 'Scheduled_Report')
+        opts = {
+            'token': token, 'account_id': account,
+            'campaigns': schedule.get('campaigns') or 'active',
+            'do_html': bool(schedule.get('generate_html')),
+            'do_ai': bool(schedule.get('include_ai')),
+            'title': f"{name}_{now.strftime('%d-%m-%Y')}",
+            'emails': schedule.get('email_recipients', ''),
+            'start': None, 'end': now.date(), 'granularity': 'monthly',
+        }
+        (runner or _run_report_job)(job_id, opts)
+        job = _jobs.get(job_id, {})
+        if job.get('status') == 'done':
+            schedule['last_status'] = f"Done: {job.get('report_name', '')}"
+        else:
+            schedule['last_status'] = f"Failed: {job.get('error') or 'unknown error'}"
+        started.append(job_id)
+    if changed:
+        _save_state()
+    return started
+
+
+def _scheduler_loop():
+    while True:
+        try:
+            _run_due_schedules()
+        except Exception:
+            logger.exception('Scheduler error')
+        time.sleep(60)
+
+
+def start_scheduler():
+    """Start the background thread that runs schedules. Off in demo mode."""
+    if demo_mode() or not _flag('SCHEDULER_ENABLED', True):
+        return None
+    thread = threading.Thread(target=_scheduler_loop, name='report-scheduler', daemon=True)
+    thread.start()
+    return thread
+
 
 @app.route('/generate', methods=['GET', 'POST'])
 def generate():
@@ -303,148 +1029,126 @@ def generate():
         custom_ids = request.form.get('custom_campaign_ids', '').strip()
         if campaigns == 'custom' and (selected_ids or custom_ids):
             campaigns = selected_ids or custom_ids
-        generate_html = request.form.get('generate_html') == 'on'
-        include_ai = request.form.get('include_ai') == 'on'
-        report_title = request.form.get('report_title', '').strip()
-        email_recipients = request.form.get('email_recipients', '').strip()
-        date_range = request.form.get('date_range', 'last_30').strip()
-        start_date = request.form.get('start_date', '').strip()
-        end_date = request.form.get('end_date', '').strip()
-        granularity = request.form.get('granularity', 'monthly').strip()
 
-        if not token or not account_id:
-            flash('Access token and Account ID are required.', 'error')
+        if not _is_set(token) or not _is_set(account_id):
+            flash('Access token and Account ID are required. No LinkedIn account? '
+                  'Use Import Data, or open the sample report.', 'error')
+            return redirect(url_for('generate'))
+        try:
+            start, end = _period_from_form(
+                request.form.get('date_range', 'last_30').strip(),
+                request.form.get('start_date', ''), request.form.get('end_date', ''))
+        except ValueError as exc:
+            flash(str(exc), 'error')
             return redirect(url_for('generate'))
 
-        job_id = f"job_{int(time.time())}"
-        _jobs[job_id] = {
-            'status': 'running', 'progress': 0,
-            'message': 'Starting report generation...',
-            'output_pptx': None, 'output_html': None, 'error': None,
-            'started': datetime.now().strftime('%I:%M %p'),
+        job_id = _new_job()
+        opts = {
+            'token': token.strip(), 'account_id': account_id.strip(), 'campaigns': campaigns,
+            'do_html': request.form.get('generate_html') == 'on',
+            'do_ai': request.form.get('include_ai') == 'on',
+            'title': request.form.get('report_title', '').strip(),
+            'emails': request.form.get('email_recipients', '').strip(),
+            'start': start, 'end': end,
+            'granularity': request.form.get('granularity', 'monthly').strip(),
         }
-
-        def _run(jid, tk, acct, camps, do_html, do_ai, title, emails):
-            try:
-                _jobs[jid]['message'] = 'Connecting to LinkedIn API...'
-                _jobs[jid]['progress'] = 10
-                from src.linkedin_client import LinkedInClient
-                client = LinkedInClient(access_token=tk, account_id=acct)
-
-                _jobs[jid]['message'] = 'Resolving campaigns...'
-                _jobs[jid]['progress'] = 20
-                campaign_ids = client.get_campaign_ids(camps)
-                if not campaign_ids:
-                    _jobs[jid]['status'] = 'error'
-                    _jobs[jid]['error'] = 'No campaigns found.'
-                    return
-
-                _jobs[jid]['message'] = f'Fetching data for {len(campaign_ids)} campaigns...'
-                _jobs[jid]['progress'] = 30
-                data = client.fetch_all_campaign_data(campaign_ids)
-
-                OUTPUT_DIR.mkdir(exist_ok=True)
-                ts = datetime.now().strftime('%d-%m-%Y_%H-%M-%S')
-                base_name = title or f'LinkedIn_Report_{ts}'
-                # Sanitize
-                base_name = "".join(c for c in base_name if c.isalnum() or c in ' _-').strip()
-                base_name = base_name.replace(' ', '_') or f'LinkedIn_Report_{ts}'
-                json_path = OUTPUT_DIR / f'{base_name}.json'
-                json_path.write_text(json.dumps(data, indent=2, default=str))
-
-                _jobs[jid]['message'] = 'Generating PPTX report...'
-                _jobs[jid]['progress'] = 55
-                from src.report_generator import generate_report
-                pptx_path = str(OUTPUT_DIR / f'{base_name}.pptx')
-                logo_path = str(ASSETS_DIR / 'logo.png')
-                generate_report(str(json_path), pptx_path, logo_path=logo_path)
-                _jobs[jid]['output_pptx'] = f'{base_name}.pptx'
-
-                if do_html:
-                    _jobs[jid]['message'] = 'Generating HTML report...'
-                    _jobs[jid]['progress'] = 75
-                    from src.html_report import generate_html_report
-                    html_path = str(OUTPUT_DIR / f'{base_name}.html')
-                    generate_html_report(data, html_path)
-                    _jobs[jid]['output_html'] = f'{base_name}.html'
-
-                # Save to data store
-                try:
-                    from src.data_store import DataStore
-                    DataStore().save_report(data)
-                except Exception as e:
-                    logger.warning("DataStore save failed: %s", e)
-
-                # Email if requested
-                if emails:
-                    _jobs[jid]['message'] = 'Sending email notifications...'
-                    _jobs[jid]['progress'] = 90
-                    try:
-                        from src.email_sender import send_report_email, format_report_email_body
-                        recipients = [r.strip() for r in emails.split(',') if r.strip()]
-                        body = format_report_email_body(data)
-                        send_report_email(
-                            recipient_emails=recipients,
-                            subject=f"LinkedIn Campaign Report - {data.get('report_date', '')}",
-                            body_html=body,
-                            attachment_paths=[pptx_path],
-                        )
-                    except Exception as e:
-                        logger.warning("Email failed: %s", e)
-
-                _jobs[jid]['status'] = 'done'
-                _jobs[jid]['progress'] = 100
-                _jobs[jid]['message'] = 'Report generated successfully!'
-                _jobs[jid]['report_name'] = base_name
-                _log_activity('Report generated', base_name)
-                # Track version
-                if base_name not in _versions:
-                    _versions[base_name] = []
-                _versions[base_name].append({
-                    'version': len(_versions[base_name]) + 1,
-                    'time': datetime.now().strftime('%d %b %Y, %I:%M %p'),
-                    'campaigns': len(campaign_ids),
-                    'type': 'full_generate',
-                })
-
-            except Exception as e:
-                _jobs[jid]['status'] = 'error'
-                _jobs[jid]['error'] = str(e)
-                _jobs[jid]['message'] = f'Error: {e}'
-                logger.exception("Report generation failed")
-
-        thread = threading.Thread(
-            target=_run,
-            args=(job_id, token, account_id, campaigns, generate_html, include_ai, report_title, email_recipients),
-            daemon=True)
+        thread = threading.Thread(target=_run_report_job, args=(job_id, opts), daemon=True)
         thread.start()
         return redirect(url_for('job_status_page', job_id=job_id))
 
     return render_template('generate.html', env=env)
 
 
+@app.route('/demo')
+def load_demo():
+    """Open the bundled sample report (made-up data). No LinkedIn account needed."""
+    target = OUTPUT_DIR / f'{DEMO_REPORT_NAME}.json'
+    sample = SAMPLES_DIR / 'demo_report.json'
+    if not target.is_file():
+        if not sample.is_file():
+            flash('The sample report file is missing from the samples folder.', 'error')
+            return redirect(url_for('dashboard'))
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sample, target)
+        _log_activity('Sample report loaded', DEMO_REPORT_NAME)
+    try:
+        _build_deck(DEMO_REPORT_NAME, include_ai=False)
+    except Exception as exc:
+        logger.warning('Sample PowerPoint not built: %s', exc)
+    return redirect(url_for('view_report', report_name=DEMO_REPORT_NAME))
+
+
+@app.route('/import', methods=['GET', 'POST'])
+def import_data():
+    """Make a report from a CSV or JSON file. No LinkedIn account needed."""
+    if request.method == 'POST':
+        upload = request.files.get('file')
+        if upload is None or not upload.filename:
+            flash('Choose a CSV or JSON file first.', 'error')
+            return redirect(url_for('import_data'))
+        try:
+            from src.csv_import import report_from_upload
+            data = report_from_upload(
+                upload.filename, upload.read(),
+                account_name=request.form.get('account_name', '').strip()[:80])
+        except ValueError as exc:
+            flash(str(exc), 'error')
+            return redirect(url_for('import_data'))
+
+        ts = datetime.now().strftime('%d-%m-%Y_%H-%M-%S')
+        stem = Path(upload.filename).stem
+        base_name = _unique_base_name(_safe_base_name(
+            request.form.get('report_title') or f'Imported_{stem}', f'Imported_Report_{ts}'))
+        try:
+            warnings = _publish_report(
+                base_name, data, do_html=request.form.get('generate_html') == 'on',
+                include_ai=request.form.get('include_ai') == 'on', kind='import')
+        except Exception as exc:
+            logger.exception('Import failed')
+            flash(f'The file was read, but the report could not be built: {exc}', 'error')
+            return redirect(url_for('import_data'))
+        count = len(data.get('campaigns', []))
+        flash(f'Report created from {upload.filename}: {count} campaign(s).', 'success')
+        for warning in warnings:
+            flash(warning, 'error')
+        return redirect(url_for('view_report', report_name=base_name))
+
+    return render_template('import.html')
+
+
+@app.route('/samples/<path:sample_path>')
+def sample_file(sample_path):
+    """Serve a bundled sample file (the sample CSV and the sample creative images)."""
+    if Path(sample_path).suffix.lower() not in ('.png', '.jpg', '.jpeg', '.csv', '.json'):
+        return jsonify({'error': 'not found'}), 404
+    return send_from_directory(str(SAMPLES_DIR), sample_path)
+
+
 @app.route('/regenerate/<report_name>')
 def regenerate_from_data(report_name):
-    """Re-generate PPTX from existing JSON data (skip API fetch)."""
-    data = _get_report_data(report_name)
-    if not data:
+    """Rebuild the PowerPoint from the saved report data (no LinkedIn call)."""
+    data = _load_report(report_name)
+    if data is None:
         flash('JSON data not found for this report.', 'error')
         return redirect(url_for('dashboard'))
 
     try:
-        json_path = str(OUTPUT_DIR / f"{report_name}.json")
-        pptx_path = str(OUTPUT_DIR / f"{report_name}_v2.pptx")
-        logo_path = str(ASSETS_DIR / 'logo.png')
-        from src.report_generator import generate_report
-        generate_report(json_path, pptx_path, logo_path=logo_path)
-        flash(f'Report regenerated: {report_name}_v2.pptx', 'success')
+        _build_deck(report_name, force=True)
+        _versions.setdefault(report_name, []).append({
+            'version': len(_versions.get(report_name, [])) + 1,
+            'time': datetime.now().strftime('%d %b %Y, %I:%M %p'),
+            'campaigns': len(data['campaigns']),
+            'type': 'rebuild',
+        })
+        _save_state()
+        flash(f'PowerPoint rebuilt: {report_name}.pptx', 'success')
     except Exception as e:
         flash(f'Regeneration failed: {e}', 'error')
 
-    return redirect(url_for('dashboard'))
+    return redirect(url_for('view_report', report_name=report_name))
 
 
-# ─── Routes: Job Status ─────────────────────────────────────────────────────
+# --- Routes: Job Status ------------------------------------------------------
 
 @app.route('/job/<job_id>')
 def job_status_page(job_id):
@@ -463,7 +1167,7 @@ def job_status_api(job_id):
     return jsonify(job)
 
 
-# ─── Routes: Report Viewer ──────────────────────────────────────────────────
+# --- Routes: Report Viewer ---------------------------------------------------
 
 @app.route('/report/<report_name>')
 def view_report(report_name):
@@ -473,22 +1177,22 @@ def view_report(report_name):
         return redirect(url_for('dashboard'))
 
     campaigns = data.get('campaigns', [])
-    report_date = data.get('report_date', 'N/A')
+    report_date = data.get('report_date') or 'N/A'
     agg = _aggregate_campaigns(campaigns)
 
     # Campaign types for filter
     campaign_types = sorted(set(c.get('campaign_type', 'Other') for c in campaigns))
 
-    # Monthly trends
-    monthly = {}
+    # Monthly trends, added up across campaigns, oldest period first
+    totals = {}
     for c in campaigns:
         for m in c.get('monthly_trends', []):
             label = m.get('month', 'Unknown')
-            if label not in monthly:
-                monthly[label] = {'impressions': 0, 'clicks': 0, 'spend': 0}
-            monthly[label]['impressions'] += m.get('impressions', 0)
-            monthly[label]['clicks'] += m.get('clicks', 0)
-            monthly[label]['spend'] += m.get('cost', 0)
+            slot = totals.setdefault(label, {'impressions': 0, 'clicks': 0, 'spend': 0})
+            slot['impressions'] += m.get('impressions', 0)
+            slot['clicks'] += m.get('clicks', 0)
+            slot['spend'] += m.get('cost', 0)
+    monthly = {label: totals[label] for label in sorted(totals, key=month_sort_key)}
 
     # Engagement breakdown
     engagement_data = []
@@ -500,9 +1204,9 @@ def view_report(report_name):
             'shares': c.get('shares', 0) or 0,
         })
 
-    # Check which files exist
-    files = {}
-    for ext in ['.pptx', '.json', '.html', '.pdf']:
+    # Which files can be downloaded. The PowerPoint is built on first download.
+    files = {'.pptx': True}
+    for ext in ['.json', '.html', '.pdf']:
         if (OUTPUT_DIR / f"{report_name}{ext}").is_file():
             files[ext] = True
 
@@ -511,10 +1215,10 @@ def view_report(report_name):
                            campaigns=campaigns, agg=agg,
                            campaign_types=campaign_types,
                            monthly=monthly, engagement_data=engagement_data,
-                           files=files)
+                           files=files, report=data)
 
 
-# ─── Routes: Demographics ───────────────────────────────────────────────────
+# --- Routes: Demographics ----------------------------------------------------
 
 @app.route('/demographics/<report_name>')
 def demographics(report_name):
@@ -526,40 +1230,13 @@ def demographics(report_name):
     campaigns = data.get('campaigns', [])
     campaign_names = [c.get('display_name', c.get('name', 'Unknown')) for c in campaigns]
 
-    # Aggregate demographics across all campaigns
-    pivot_types = [
-        ('MEMBER_INDUSTRY', 'Industry'),
-        ('MEMBER_SENIORITY', 'Seniority'),
-        ('MEMBER_JOB_FUNCTION', 'Job Function'),
-        ('MEMBER_JOB_TITLE', 'Job Title'),
-        ('MEMBER_COMPANY_SIZE', 'Company Size'),
-        ('MEMBER_COMPANY', 'Company'),
-        ('MEMBER_REGION_V2', 'Region'),
-        ('MEMBER_COUNTRY_V2', 'Country'),
-    ]
-
+    # Add each audience breakdown up across all campaigns
+    pivot_types = list(DEMOGRAPHIC_PIVOTS)
     aggregated = {}
     for pivot_key, label in pivot_types:
-        merged = {}
-        for c in campaigns:
-            demos = c.get('demographics', {})
-            for entry in demos.get(pivot_key, []):
-                name = entry.get('displayName', 'Unknown')
-                if name not in merged:
-                    merged[name] = {'impressions': 0, 'clicks': 0}
-                merged[name]['impressions'] += entry.get('impressions', 0) or 0
-                merged[name]['clicks'] += entry.get('clicks', 0) or 0
-
-        if merged:
-            items = []
-            for name, vals in merged.items():
-                ctr = (vals['clicks'] / vals['impressions'] * 100) if vals['impressions'] else 0
-                items.append({
-                    'name': name, 'impressions': vals['impressions'],
-                    'clicks': vals['clicks'], 'ctr': round(ctr, 2),
-                })
-            items.sort(key=lambda x: x['impressions'], reverse=True)
-            aggregated[label] = items[:20]  # Top 20
+        rows = merge_demographics(campaigns, pivot_key)
+        if rows:
+            aggregated[label] = rows[:20]  # Top 20
 
     # Per-campaign selector
     selected_campaign = request.args.get('campaign', '')
@@ -573,7 +1250,7 @@ def demographics(report_name):
                            selected_campaign=selected_campaign)
 
 
-# ─── Routes: AI Insights ────────────────────────────────────────────────────
+# --- Routes: AI Insights -----------------------------------------------------
 
 @app.route('/insights/<report_name>')
 def insights(report_name):
@@ -583,17 +1260,24 @@ def insights(report_name):
         return redirect(url_for('dashboard'))
 
     campaigns = data.get('campaigns', [])
+    try:
+        from src.ollama_insights import ai_status
+        ai = ai_status()
+    except Exception as exc:
+        ai = {'enabled': False, 'provider': None, 'notes': [],
+              'message': f'AI insights are off: {exc}'}
     return render_template('insights.html',
                            report_name=report_name,
                            campaigns=campaigns,
-                           agg=_aggregate_campaigns(campaigns))
+                           agg=_aggregate_campaigns(campaigns), ai=ai)
 
 
 @app.route('/api/insights/<report_name>')
 def api_generate_insights(report_name):
-    # Return cached results if available
+    """Insights for a report: AI text when a model is set up, rule-based findings otherwise."""
     force = request.args.get('force', '') == '1'
-    if not force and report_name in _insights_cache:
+    extra = request.args.get('prompt', '').strip()[:1000]
+    if not force and not extra and report_name in _insights_cache:
         return jsonify(_insights_cache[report_name])
 
     data = _get_report_data(report_name)
@@ -603,20 +1287,34 @@ def api_generate_insights(report_name):
     campaigns = data.get('campaigns', [])
     result = {}
 
-    # AI Insights
+    # Insights. With no AI model this still returns findings worked out by rules.
     try:
-        from src.ollama_insights import generate_insights, generate_executive_summary
-        result['insights'] = generate_insights(campaigns)
+        from src.ollama_insights import (
+            ai_status, generate_insights, generate_executive_summary, rule_based_insights)
+        status = ai_status()
+        found = generate_insights(campaigns, extra_instructions=extra) if status['enabled'] else []
+        if found:
+            result['insights_source'] = 'ai'
+        else:
+            found = rule_based_insights(campaigns)
+            result['insights_source'] = 'rules'
+        result['insights'] = found
         result['executive_summary'] = generate_executive_summary(campaigns)
+        result['ai'] = status
     except Exception as e:
+        logger.warning("Insights failed: %s", e)
         result['insights'] = []
-        result['executive_summary'] = f'AI insights unavailable: {e}'
+        result['insights_source'] = 'none'
+        result['executive_summary'] = ''
+        result['ai'] = {'enabled': False, 'provider': None, 'notes': [],
+                        'message': f'Insights could not be worked out: {e}'}
 
     # Budget optimization
     try:
         from src.budget_optimizer import optimize_budget
         result['budget'] = optimize_budget(campaigns)
     except Exception as e:
+        logger.warning("Budget optimizer failed: %s", e)
         result['budget'] = []
 
     # Audience recommendations
@@ -624,6 +1322,7 @@ def api_generate_insights(report_name):
         from src.audience_recommender import generate_all_recommendations
         result['audience'] = generate_all_recommendations(data)
     except Exception as e:
+        logger.warning("Audience recommender failed: %s", e)
         result['audience'] = {}
 
     # A/B test analysis
@@ -636,17 +1335,20 @@ def api_generate_insights(report_name):
                 ab_results[c.get('id', '')] = ab
         result['ab_tests'] = ab_results
     except Exception as e:
+        logger.warning("A/B analysis failed: %s", e)
         result['ab_tests'] = {}
 
-    # Cache the results
+    result['campaign_names'] = {str(c.get('id', '')): c.get('display_name') or c.get('name', '')
+                                for c in campaigns}
     result['cached_at'] = datetime.now().strftime('%d %b %Y, %I:%M %p')
-    _insights_cache[report_name] = result
-    _add_notification('AI Insights generated', f'Insights cached for {report_name}', 'success')
+    if not extra:
+        _insights_cache[report_name] = result
+    _add_notification('Insights ready', f'Insights worked out for {report_name}', 'success')
 
     return jsonify(result)
 
 
-# ─── Routes: Budget Analysis ────────────────────────────────────────────────
+# --- Routes: Budget Analysis -------------------------------------------------
 
 @app.route('/budget/<report_name>')
 def budget_analysis(report_name):
@@ -673,7 +1375,7 @@ def budget_analysis(report_name):
                            budget_suggestions=budget_suggestions)
 
 
-# ─── Routes: Historical Trends ──────────────────────────────────────────────
+# --- Routes: Historical Trends -----------------------------------------------
 
 @app.route('/trends')
 def trends_page():
@@ -683,7 +1385,7 @@ def trends_page():
     ds_trends = {}
     try:
         from src.data_store import DataStore
-        ds = DataStore()
+        ds = DataStore(os.environ.get('DATA_STORE_PATH') or 'data/reports.db')
         for metric in ['total_impressions', 'total_clicks', 'total_spend', 'overall_ctr']:
             ds_trends[metric] = ds.get_trend(metric, limit=30)
     except Exception:
@@ -692,15 +1394,27 @@ def trends_page():
     return render_template('trends.html', trends=trends, ds_trends=ds_trends)
 
 
-# ─── Routes: File Downloads ─────────────────────────────────────────────────
+# --- Routes: File Downloads --------------------------------------------------
 
 @app.route('/download/<filename>')
 def download_file(filename):
-    safe_path = OUTPUT_DIR / filename
-    if not safe_path.is_file() or OUTPUT_DIR.resolve() not in safe_path.resolve().parents and safe_path.resolve().parent != OUTPUT_DIR.resolve():
+    path = OUTPUT_DIR / filename
+    if path.suffix.lower() not in REPORT_EXTENSIONS:
         flash('File not found.', 'error')
         return redirect(url_for('dashboard'))
-    return send_file(safe_path, as_attachment=True)
+    # The PowerPoint is built the first time it is asked for.
+    if (path.suffix.lower() == '.pptx' and not path.is_file()
+            and (OUTPUT_DIR / f'{path.stem}.json').is_file()):
+        try:
+            _build_deck(path.stem)
+        except Exception as exc:
+            logger.exception('PowerPoint build failed')
+            flash(f'The PowerPoint could not be built: {exc}', 'error')
+            return redirect(url_for('view_report', report_name=path.stem))
+    if not path.is_file():
+        flash('File not found.', 'error')
+        return redirect(url_for('dashboard'))
+    return send_file(path, as_attachment=True)
 
 
 @app.route('/view-html/<filename>')
@@ -712,38 +1426,62 @@ def view_html_report(filename):
     return send_from_directory(str(OUTPUT_DIR), filename)
 
 
+def _csv_response(header, rows, filename):
+    """A CSV download built in memory with proper quoting."""
+    def cell(value):
+        # Text that starts like a formula would run in a spreadsheet, so it gets a quote mark.
+        if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r'):
+            return "'" + value
+        return '' if value is None else value
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator='\n')
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([cell(v) for v in row])
+    return Response(
+        buf.getvalue(), mimetype='text/csv',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+
+
+def _ratio_text(campaign, field):
+    """A ratio with two decimals, or empty text when it could not be worked out."""
+    if not campaign.get(field + '_available', True):
+        return ''
+    return f"{campaign.get(field) or 0:.2f}"
+
+
 @app.route('/api/export-csv/<report_name>')
 def export_csv(report_name):
     data = _get_report_data(report_name)
     if not data:
         return jsonify({'error': 'not found'}), 404
 
-    campaigns = data.get('campaigns', [])
-    lines = ['Campaign,Type,Status,Impressions,Clicks,CTR,CPC,Spend,Engagements,Likes,Comments,Shares']
-    for c in campaigns:
-        name = (c.get('display_name') or c.get('name', 'Unknown')).replace(',', ' ')
-        lines.append(
-            f"{name},{c.get('campaign_type','')},{c.get('status','')},"
-            f"{c.get('impressions',0) or 0},{c.get('clicks',0) or 0},"
-            f"{c.get('ctr',0) or 0:.2f},{c.get('cpc',0) or 0:.2f},"
-            f"{c.get('cost_usd',0) or 0:.2f},{c.get('engagements',0) or 0},"
-            f"{c.get('likes',0) or 0},{c.get('comments',0) or 0},{c.get('shares',0) or 0}"
-        )
-
-    csv_content = '\n'.join(lines)
-    csv_path = OUTPUT_DIR / f"{report_name}.csv"
-    csv_path.write_text(csv_content)
-    return send_file(csv_path, as_attachment=True, download_name=f"{report_name}.csv")
+    rows = []
+    for c in data.get('campaigns', []):
+        rows.append([
+            c.get('display_name') or c.get('name', 'Unknown'),
+            c.get('campaign_type', ''), c.get('status', ''),
+            c.get('impressions', 0), c.get('clicks', 0),
+            _ratio_text(c, 'ctr'), _ratio_text(c, 'cpc'),
+            f"{c.get('cost_usd') or 0:.2f}", c.get('engagements', 0),
+            c.get('likes', 0), c.get('comments', 0), c.get('shares', 0),
+        ])
+    return _csv_response(
+        ['Campaign', 'Type', 'Status', 'Impressions', 'Clicks', 'CTR', 'CPC', 'Spend',
+         'Engagements', 'Likes', 'Comments', 'Shares'],
+        rows, f"{report_name}.csv")
 
 
-# ─── Routes: Settings ───────────────────────────────────────────────────────
+# --- Routes: Settings --------------------------------------------------------
 
 @app.route('/settings', methods=['GET', 'POST'])
 def settings():
     if request.method == 'POST':
         env = _load_env()
-        for key in request.form:
-            env[key] = request.form[key]
+        for key in SETTINGS_KEYS:
+            if key in request.form:
+                env[key] = _clean_setting(request.form[key])
         ai = request.form.get('AI_PROVIDER', 'ollama')
         if ai == 'none':
             env['AI_INSIGHTS_ENABLED'] = 'false'
@@ -756,69 +1494,105 @@ def settings():
             env['OLLAMA_ENABLED'] = 'false'
 
         _save_env(env)
-        for k, v in env.items():
-            os.environ[k] = v
+        _apply_env(env)
         flash('Settings saved successfully!', 'success')
         return redirect(url_for('settings'))
 
     env = _load_env()
 
-    # Check Ollama status
+    # Which AI provider is picked. Older .env files have no AI_PROVIDER line.
+    ai_provider = (env.get('AI_PROVIDER') or '').lower()
+    if ai_provider == 'claude':
+        ai_provider = 'anthropic'
+    if env.get('AI_INSIGHTS_ENABLED') == 'false':
+        ai_provider = 'none'
+    elif ai_provider not in ('ollama', 'anthropic', 'openai', 'none'):
+        if env.get('OLLAMA_ENABLED', 'true') != 'false':
+            ai_provider = 'ollama'
+        elif _is_set(env.get('ANTHROPIC_API_KEY')):
+            ai_provider = 'anthropic'
+        elif _is_set(env.get('OPENAI_API_KEY')):
+            ai_provider = 'openai'
+        else:
+            ai_provider = 'ollama'
+
+    # Is Ollama running at the address in the settings?
     ollama_ok = False
     try:
-        import requests as req
-        resp = req.get('http://localhost:11434/api/tags', timeout=3)
-        ollama_ok = resp.status_code == 200
+        from src.ollama_insights import check_ollama_available
+        ollama_ok = check_ollama_available(timeout=2)[0]
     except Exception:
         pass
 
-    return render_template('settings.html', env=env, ollama_ok=ollama_ok)
+    return render_template('settings.html', env=env, ollama_ok=ollama_ok,
+                           ai_provider=ai_provider)
 
 
-# ─── API Routes ──────────────────────────────────────────────────────────────
+# --- API Routes --------------------------------------------------------------
 
-@app.route('/api/test-linkedin')
+def _linkedin_args():
+    """Token, account and status from a JSON body (preferred) or the query string."""
+    body = _body() if request.method == 'POST' else {}
+    token = str(body.get('token') or request.args.get('token', '')).strip()
+    account = str(body.get('account') or request.args.get('account', '')).strip()
+    status = str(body.get('status') or request.args.get('status', '')).strip()
+    return token, account, status
+
+
+def _linkedin_problem(resp):
+    """A plain sentence for a failed LinkedIn API answer."""
+    from src.linkedin_client import api_version
+    code = resp.status_code
+    if code == 401:
+        return 'Invalid or expired access token.'
+    if code == 403:
+        return ('The token works but may not open this ad account. It needs the r_ads and '
+                'r_ads_reporting permissions, and your user needs access to the account.')
+    if code == 404:
+        return 'Ad account not found. Check the Account ID.'
+    if code == 426 or 'version' in resp.text[:400].lower():
+        return (f'LinkedIn did not accept API version {api_version()}. Set '
+                'LINKEDIN_API_VERSION in Settings to a current version, for example 202611.')
+    return f'LinkedIn API error {code}: {resp.text[:200]}'
+
+
+@app.route('/api/test-linkedin', methods=['GET', 'POST'])
 def test_linkedin():
-    token = request.args.get('token', '')
-    account = request.args.get('account', '')
-    if not token or not account:
+    """Check a LinkedIn access token against an ad account."""
+    token, account, _ = _linkedin_args()
+    if not _is_set(token) or not _is_set(account):
         return jsonify({'ok': False, 'message': 'Token and Account ID required'})
+    if not account.isdigit():
+        return jsonify({'ok': False, 'message': 'The Account ID is numbers only, for example 123456789.'})
     try:
         import requests as req
+        from src.linkedin_client import LinkedInClient
         resp = req.get(
             f'https://api.linkedin.com/rest/adAccounts/{account}/adCampaigns?q=search&count=1',
-            headers={'Authorization': f'Bearer {token}',
-                     'LinkedIn-Version': '202503',
-                     'X-Restli-Protocol-Version': '2.0.0'},
-            timeout=10)
+            headers=LinkedInClient(token, account)._rest_headers, timeout=10)
         if resp.status_code == 200:
             return jsonify({'ok': True, 'message': f'Connected to account {account}!'})
-        elif resp.status_code == 401:
-            return jsonify({'ok': False, 'message': 'Invalid or expired access token'})
-        return jsonify({'ok': False, 'message': f'API error: {resp.status_code}'})
+        return jsonify({'ok': False, 'message': _linkedin_problem(resp)})
     except Exception as e:
-        return jsonify({'ok': False, 'message': str(e)})
+        return jsonify({'ok': False, 'message': f'Could not reach LinkedIn: {e}'})
 
 
-@app.route('/api/list-campaigns')
+@app.route('/api/list-campaigns', methods=['GET', 'POST'])
 def api_list_campaigns():
     """Fetch campaigns from LinkedIn for the campaign picker."""
-    token = request.args.get('token', '')
-    account = request.args.get('account', '')
-    status = request.args.get('status', '')  # 'active', 'all'
-    if not token or not account:
+    token, account, status = _linkedin_args()  # status: 'active' or 'all'
+    if not _is_set(token) or not _is_set(account):
         return jsonify({'ok': False, 'campaigns': [], 'message': 'Token and Account ID required'})
+    if not account.isdigit():
+        return jsonify({'ok': False, 'campaigns': [],
+                        'message': 'The Account ID is numbers only, for example 123456789.'})
     try:
         import requests as req
+        from src.linkedin_client import LinkedInClient
         url = f'https://api.linkedin.com/rest/adAccounts/{account}/adCampaigns?q=search&count=100'
-        resp = req.get(url, headers={
-            'Authorization': f'Bearer {token}',
-            'LinkedIn-Version': '202503',
-            'X-Restli-Protocol-Version': '2.0.0',
-        }, timeout=15)
+        resp = req.get(url, headers=LinkedInClient(token, account)._rest_headers, timeout=15)
         if resp.status_code != 200:
-            return jsonify({'ok': False, 'campaigns': [],
-                            'message': f'API error {resp.status_code}: {resp.text[:200]}'})
+            return jsonify({'ok': False, 'campaigns': [], 'message': _linkedin_problem(resp)})
         elements = resp.json().get('elements', [])
         campaigns = []
         for c in elements:
@@ -838,20 +1612,24 @@ def api_list_campaigns():
         campaigns.sort(key=lambda x: (0 if x['status'] == 'ACTIVE' else 1, x['name']))
         return jsonify({'ok': True, 'campaigns': campaigns, 'count': len(campaigns)})
     except Exception as e:
-        return jsonify({'ok': False, 'campaigns': [], 'message': str(e)})
+        return jsonify({'ok': False, 'campaigns': [], 'message': f'Could not reach LinkedIn: {e}'})
 
 
 @app.route('/api/test-ollama')
 def test_ollama():
+    """Check whether Ollama is running at the address in the settings."""
     try:
-        import requests as req
-        resp = req.get('http://localhost:11434/api/tags', timeout=5)
-        if resp.status_code == 200:
-            models = [m.get('name', '') for m in resp.json().get('models', [])]
+        from src.ollama_insights import check_ollama_available, _ollama_url, _ollama_model
+        running, models = check_ollama_available(timeout=5)
+        if running and models:
             return jsonify({'ok': True, 'message': f'Connected! Models: {", ".join(models[:5])}'})
-    except Exception:
-        pass
-    return jsonify({'ok': False, 'message': 'Ollama not running.'})
+        if running:
+            return jsonify({'ok': False, 'message': 'Ollama is running but has no model yet. '
+                            f'Run: ollama pull {_ollama_model()}'})
+        return jsonify({'ok': False, 'message': f'Ollama is not running at {_ollama_url()}. '
+                        'AI insights stay off until a model is set up. Everything else works.'})
+    except Exception as e:
+        return jsonify({'ok': False, 'message': f'Ollama check failed: {e}'})
 
 
 @app.route('/api/reports')
@@ -870,7 +1648,7 @@ def api_campaign_detail(report_name, campaign_id):
     return jsonify({'error': 'campaign not found'}), 404
 
 
-# ─── Routes: Funnel Visualization ──────────────────────────────────
+# --- Routes: Funnel Visualization --------------------------------------------
 
 @app.route('/funnel/<report_name>')
 def funnel_page(report_name):
@@ -883,7 +1661,7 @@ def funnel_page(report_name):
     return render_template('funnel.html', report_name=report_name, campaigns=campaigns, agg=agg)
 
 
-# ─── Routes: Compare Reports ──────────────────────────────────────
+# --- Routes: Compare Reports -------------------------------------------------
 
 @app.route('/compare')
 def compare_page():
@@ -903,32 +1681,42 @@ def compare_page():
     return render_template('compare.html', reports=reports, selected=selected, comparison=comparison)
 
 
-# ─── Routes: Schedule Manager ─────────────────────────────────────
-
-_schedules = []
+# --- Routes: Schedule Manager ------------------------------------------------
 
 @app.route('/schedules', methods=['GET', 'POST'])
 def schedule_page():
     if request.method == 'POST':
+        run_time = request.form.get('time', '09:00').strip()
+        if not re.match(r'^([01]?\d|2[0-3]):[0-5]\d$', run_time):
+            run_time = '09:00'
+        frequency = request.form.get('frequency', 'weekly')
+        if frequency not in ('daily', 'weekly', 'biweekly', 'monthly'):
+            frequency = 'weekly'
         schedule = {
-            'id': f"sched_{int(time.time())}",
-            'name': request.form.get('name', 'Unnamed Schedule'),
-            'frequency': request.form.get('frequency', 'weekly'),
-            'day': request.form.get('day', 'monday'),
-            'time': request.form.get('time', '09:00'),
+            'id': f"sched_{int(time.time() * 1000)}",
+            'name': request.form.get('name', '').strip()[:80] or 'Unnamed Schedule',
+            'frequency': frequency,
+            'day': request.form.get('day', 'monday').lower(),
+            'time': run_time,
             'campaigns': request.form.get('campaigns', 'active'),
-            'email_recipients': request.form.get('email_recipients', ''),
+            'email_recipients': request.form.get('email_recipients', '').strip(),
             'generate_html': request.form.get('generate_html') == 'on',
             'include_ai': request.form.get('include_ai') == 'on',
             'enabled': True,
             'last_run': None,
+            'last_status': None,
             'created': datetime.now().strftime('%d %b %Y'),
         }
         _schedules.append(schedule)
-        flash('Schedule created!', 'success')
+        _log_activity('Schedule created', schedule['name'], notify=False)
+        flash('Schedule created! It runs while this app is running.', 'success')
         return redirect(url_for('schedule_page'))
 
-    return render_template('schedules.html', schedules=_schedules)
+    env = _load_env()
+    has_credentials = (_is_set(env.get('LINKEDIN_ACCESS_TOKEN'))
+                       and _is_set(env.get('LINKEDIN_ACCOUNT_ID')))
+    return render_template('schedules.html', schedules=_schedules,
+                           has_credentials=has_credentials)
 
 
 @app.route('/api/schedule/<schedule_id>/toggle', methods=['POST'])
@@ -942,32 +1730,43 @@ def toggle_schedule(schedule_id):
 
 @app.route('/api/schedule/<schedule_id>/delete', methods=['POST'])
 def delete_schedule(schedule_id):
-    global _schedules
-    _schedules = [s for s in _schedules if s['id'] != schedule_id]
+    _schedules[:] = [s for s in _schedules if s['id'] != schedule_id]
     return jsonify({'ok': True})
 
 
-# ─── Routes: Alerts Configuration ─────────────────────────────────
-
-_alerts = []
+# --- Routes: Alerts Configuration --------------------------------------------
 
 @app.route('/alerts', methods=['GET', 'POST'])
 def alerts_page():
     if request.method == 'POST':
+        try:
+            threshold = float(request.form.get('threshold', 0) or 0)
+        except ValueError:
+            flash('The threshold must be a number.', 'error')
+            return redirect(url_for('alerts_page'))
+        metric = request.form.get('metric', 'ctr')
+        condition = request.form.get('condition', 'below')
         alert = {
-            'id': f"alert_{int(time.time())}",
-            'name': request.form.get('name', 'Unnamed Alert'),
-            'metric': request.form.get('metric', 'ctr'),
-            'condition': request.form.get('condition', 'below'),
-            'threshold': float(request.form.get('threshold', 0) or 0),
-            'notify_email': request.form.get('notify_email', ''),
+            'id': f"alert_{int(time.time() * 1000)}",
+            'name': request.form.get('name', '').strip()[:80] or 'Unnamed Alert',
+            'metric': metric if metric in ALERT_METRICS else 'ctr',
+            'condition': condition if condition in ALERT_CONDITIONS else 'below',
+            'threshold': threshold,
+            'notify_email': request.form.get('notify_email', '').strip(),
             'notify_slack': request.form.get('notify_slack') == 'on',
             'enabled': True,
             'created': datetime.now().strftime('%d %b %Y'),
             'last_triggered': None,
+            'last_message': None,
         }
         _alerts.append(alert)
-        flash('Alert created!', 'success')
+        # Check it against the newest report straight away, so the result is visible.
+        latest_meta, _ = _get_latest_report_data()
+        fired = _evaluate_alerts(latest_meta['name'], only=[alert]) if latest_meta else []
+        if fired:
+            flash(f'Alert created. It matches the latest report right now: {fired[0]}', 'success')
+        else:
+            flash('Alert created. It is checked every time a new report is made.', 'success')
         return redirect(url_for('alerts_page'))
 
     return render_template('alerts.html', alerts=_alerts)
@@ -984,48 +1783,53 @@ def toggle_alert(alert_id):
 
 @app.route('/api/alert/<alert_id>/delete', methods=['POST'])
 def delete_alert(alert_id):
-    global _alerts
-    _alerts = [a for a in _alerts if a['id'] != alert_id]
+    _alerts[:] = [a for a in _alerts if a['id'] != alert_id]
     return jsonify({'ok': True})
 
 
-# ─── Routes: Report Management ────────────────────────────────────
+# --- Routes: Report Management -----------------------------------------------
 
 @app.route('/api/delete-report/<report_name>', methods=['POST'])
 def delete_report(report_name):
     deleted = []
-    for ext in ['.pptx', '.json', '.html', '.pdf', '.csv']:
+    for ext in REPORT_EXTENSIONS:
         path = OUTPUT_DIR / f"{report_name}{ext}"
         if path.is_file():
             path.unlink()
             deleted.append(ext)
     if deleted:
+        _report_cache.pop(report_name, None)
+        _insights_cache.pop(report_name, None)
+        _favorites.discard(report_name)
+        _log_activity('Report deleted', report_name, notify=False)
         return jsonify({'ok': True, 'deleted': deleted})
     return jsonify({'ok': False, 'message': 'No files found'}), 404
 
 
 @app.route('/api/export-pdf/<report_name>')
 def export_pdf(report_name):
-    """Generate and download PDF from report data."""
-    data = _get_report_data(report_name)
-    if not data:
+    """Convert the report's PowerPoint to PDF and download it (needs LibreOffice)."""
+    if _load_report(report_name) is None:
         return jsonify({'error': 'not found'}), 404
+    pdf_path = OUTPUT_DIR / f"{report_name}.pdf"
+    result = ''
     try:
+        pptx_path = _build_deck(report_name)
         from src.pdf_exporter import export_pdf as gen_pdf
-        pdf_path = str(OUTPUT_DIR / f"{report_name}.pdf")
-        pptx_path = str(OUTPUT_DIR / f"{report_name}.pptx")
-        gen_pdf(pptx_path, pdf_path)
-        return send_file(pdf_path, as_attachment=True, download_name=f"{report_name}.pdf")
-    except ImportError:
-        return jsonify({'error': 'PDF exporter not available. Install weasyprint or reportlab.'}), 500
+        result = gen_pdf(str(pptx_path), str(pdf_path))
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        logger.warning('PDF export failed: %s', e)
+    if not result or not pdf_path.is_file():
+        message = ('The PDF could not be made. PDF export needs LibreOffice installed on this '
+                   'computer. Without it, open the PowerPoint file and use Save as PDF.')
+        return jsonify({'ok': False, 'error': message, 'message': message}), 501
+    return send_file(pdf_path, as_attachment=True, download_name=f"{report_name}.pdf")
 
 
 @app.route('/api/email-report/<report_name>', methods=['POST'])
 def email_report(report_name):
     """Send report via email from the report viewer."""
-    recipients = request.json.get('recipients', '')
+    recipients = str(_body().get('recipients', '') or '').strip()
     if not recipients:
         return jsonify({'ok': False, 'message': 'No recipients provided'})
 
@@ -1033,24 +1837,10 @@ def email_report(report_name):
     if not data:
         return jsonify({'ok': False, 'message': 'Report not found'})
 
-    try:
-        from src.email_sender import send_report_email, format_report_email_body
-        recipient_list = [r.strip() for r in recipients.split(',') if r.strip()]
-        body = format_report_email_body(data)
-        attachments = []
-        pptx = OUTPUT_DIR / f"{report_name}.pptx"
-        if pptx.is_file():
-            attachments.append(str(pptx))
-
-        send_report_email(
-            recipient_emails=recipient_list,
-            subject=f"LinkedIn Campaign Report - {report_name}",
-            body_html=body,
-            attachment_paths=attachments,
-        )
-        return jsonify({'ok': True, 'message': f'Report sent to {len(recipient_list)} recipient(s)!'})
-    except Exception as e:
-        return jsonify({'ok': False, 'message': str(e)})
+    ok, message = _send_report_email(report_name, data, recipients)
+    if ok:
+        _log_activity('Report emailed', report_name, notify=False)
+    return jsonify({'ok': ok, 'message': message})
 
 
 @app.route('/api/refresh-token', methods=['POST'])
@@ -1061,20 +1851,30 @@ def refresh_token():
     client_secret = env.get('LINKEDIN_CLIENT_SECRET')
     refresh_tok = env.get('LINKEDIN_REFRESH_TOKEN')
 
-    if not all([client_id, client_secret, refresh_tok]):
-        return jsonify({'ok': False, 'message': 'Client ID, Client Secret, and Refresh Token are required'})
+    if not all(_is_set(v) for v in (client_id, client_secret, refresh_tok)):
+        return jsonify({'ok': False, 'message': 'Client ID, Client Secret, and Refresh Token are required. '
+                        'Add them in Settings first.'})
 
     try:
         from src.token_refresh import refresh_access_token
-        new_token = refresh_access_token(client_id, client_secret, refresh_tok)
-        if new_token:
-            env['LINKEDIN_ACCESS_TOKEN'] = new_token
-            _save_env(env)
-            os.environ['LINKEDIN_ACCESS_TOKEN'] = new_token
-            return jsonify({'ok': True, 'message': 'Token refreshed successfully!'})
-        return jsonify({'ok': False, 'message': 'Token refresh returned empty result'})
+        result = refresh_access_token(client_id, client_secret, refresh_tok)
     except Exception as e:
-        return jsonify({'ok': False, 'message': str(e)})
+        return jsonify({'ok': False, 'message': f'Token refresh failed: {e}'})
+
+    # refresh_access_token returns a dict: success, access_token, refresh_token, expires_in, error
+    if isinstance(result, dict) and result.get('success') and result.get('access_token'):
+        env['LINKEDIN_ACCESS_TOKEN'] = result['access_token']
+        if result.get('refresh_token'):
+            env['LINKEDIN_REFRESH_TOKEN'] = result['refresh_token']
+        _save_env(env)
+        _apply_env(env)
+        days = int(result.get('expires_in') or 0) // 86400
+        message = 'Token refreshed successfully!'
+        if days:
+            message += f' The new token lasts about {days} days.'
+        return jsonify({'ok': True, 'message': message})
+    error = result.get('error') if isinstance(result, dict) else ''
+    return jsonify({'ok': False, 'message': error or 'LinkedIn did not return a new token.'})
 
 
 @app.route('/api/health-scores/<report_name>')
@@ -1127,7 +1927,7 @@ def api_compare_data():
     return jsonify(result)
 
 
-# ─── Routes: Campaign Detail ──────────────────────────────────────
+# --- Routes: Campaign Detail -------------------------------------------------
 
 @app.route('/campaign/<report_name>/<campaign_id>')
 def campaign_detail(report_name, campaign_id):
@@ -1147,7 +1947,7 @@ def campaign_detail(report_name, campaign_id):
                            report_name=report_name, campaign=campaign)
 
 
-# ─── Routes: Budget What-If Simulator ─────────────────────────────
+# --- Routes: Budget What-If Simulator ----------------------------------------
 
 @app.route('/whatif/<report_name>')
 def whatif_page(report_name):
@@ -1161,16 +1961,14 @@ def whatif_page(report_name):
                            campaigns=campaigns, agg=agg)
 
 
-# ─── Routes: Glossary / Help ──────────────────────────────────────
+# --- Routes: Glossary / Help -------------------------------------------------
 
 @app.route('/glossary')
 def glossary_page():
     return render_template('glossary.html')
 
 
-# ─── Routes: Activity Log ─────────────────────────────────────────
-
-_activity_log = []
+# --- Routes: Activity Log ----------------------------------------------------
 
 def _log_activity(action, detail='', notify=True):
     _activity_log.insert(0, {
@@ -1188,7 +1986,7 @@ def activity_page():
     return render_template('activity.html', log=_activity_log)
 
 
-# ─── Routes: Report Templates ─────────────────────────────────────
+# --- Routes: Report Templates ------------------------------------------------
 
 _templates = [
     {'id': 'weekly_active', 'name': 'Weekly Active Campaigns',
@@ -1208,9 +2006,7 @@ def templates_page():
     return render_template('report_templates.html', templates=_templates, env=env)
 
 
-# ─── API: Favorites / Starring ─────────────────────────────────────
-
-_favorites = set()
+# --- API: Favorites / Starring -----------------------------------------------
 
 @app.route('/api/favorite/<report_name>', methods=['POST'])
 def toggle_favorite(report_name):
@@ -1226,14 +2022,12 @@ def get_favorites():
     return jsonify(list(_favorites))
 
 
-# ─── API: Report Notes / Annotations ───────────────────────────────
-
-_notes = {}
+# --- API: Report Notes / Annotations -----------------------------------------
 
 @app.route('/api/notes/<report_name>', methods=['GET', 'POST'])
 def report_notes(report_name):
     if request.method == 'POST':
-        note = request.json.get('note', '').strip()
+        note = str(_body().get('note', '') or '').strip()[:2000]
         if not note:
             return jsonify({'ok': False, 'message': 'Note text required'}), 400
         if report_name not in _notes:
@@ -1247,7 +2041,7 @@ def report_notes(report_name):
     return jsonify(_notes.get(report_name, []))
 
 
-# ─── API: Data Quality Check ──────────────────────────────────────
+# --- API: Data Quality Check -------------------------------------------------
 
 @app.route('/api/data-quality/<report_name>')
 def data_quality(report_name):
@@ -1307,7 +2101,7 @@ def data_quality(report_name):
     return jsonify({'score': score, 'issues': issues, 'total_campaigns': len(campaigns)})
 
 
-# ─── API: Dashboard Summary Stats ─────────────────────────────────
+# --- API: Dashboard Summary Stats --------------------------------------------
 
 @app.route('/api/dashboard-summary')
 def dashboard_summary():
@@ -1324,52 +2118,29 @@ def dashboard_summary():
     })
 
 
-# ─── API: Export Table as CSV ──────────────────────────────────────
+# --- API: Export Table as CSV ------------------------------------------------
 
 @app.route('/api/export-demographics-csv/<report_name>/<pivot>')
 def export_demographics_csv(report_name, pivot):
     data = _get_report_data(report_name)
-    if not data:
+    if not data or pivot not in dict(DEMOGRAPHIC_PIVOTS):
         return jsonify({'error': 'not found'}), 404
 
-    campaigns = data.get('campaigns', [])
-    merged = {}
-    for c in campaigns:
-        demos = c.get('demographics', {})
-        for entry in demos.get(pivot, []):
-            name = entry.get('displayName', 'Unknown')
-            if name not in merged:
-                merged[name] = {'impressions': 0, 'clicks': 0}
-            merged[name]['impressions'] += entry.get('impressions', 0) or 0
-            merged[name]['clicks'] += entry.get('clicks', 0) or 0
-
-    lines = ['Name,Impressions,Clicks,CTR']
-    for name, vals in sorted(merged.items(), key=lambda x: x[1]['impressions'], reverse=True):
-        ctr = (vals['clicks'] / vals['impressions'] * 100) if vals['impressions'] else 0
-        lines.append(f'"{name}",{vals["impressions"]},{vals["clicks"]},{ctr:.2f}')
-
-    import io
-    from flask import Response
-    return Response(
-        '\n'.join(lines),
-        mimetype='text/csv',
-        headers={'Content-Disposition': f'attachment; filename={report_name}_{pivot}.csv'}
-    )
+    rows = [[row['name'], row['impressions'], row['clicks'], f"{row['ctr']:.2f}"]
+            for row in merge_demographics(data.get('campaigns', []), pivot)]
+    return _csv_response(['Name', 'Impressions', 'Clicks', 'CTR'], rows,
+                         f'{report_name}_{pivot}.csv')
 
 
-# ─── API: Export / Import Settings ────────────────────────────────
+# --- API: Export / Import Settings -------------------------------------------
 
 @app.route('/api/export-settings')
 def export_settings():
     env = _load_env()
-    # Redact sensitive values
+    # Secrets never leave the app
     safe = {}
-    sensitive = {'LINKEDIN_ACCESS_TOKEN', 'LINKEDIN_CLIENT_SECRET', 'LINKEDIN_REFRESH_TOKEN',
-                 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'EMAIL_PASSWORD', 'WEBHOOK_API_KEY'}
     for k, v in env.items():
-        safe[k] = '***REDACTED***' if k in sensitive and v else v
-    import io
-    from flask import Response
+        safe[k] = '***REDACTED***' if k in SECRET_SETTINGS and v else v
     return Response(
         json.dumps(safe, indent=2),
         mimetype='application/json',
@@ -1379,100 +2150,110 @@ def export_settings():
 
 @app.route('/api/import-settings', methods=['POST'])
 def import_settings():
-    try:
-        data = request.json
-        env = _load_env()
-        imported = 0
-        for k, v in data.items():
-            if v and v != '***REDACTED***':
-                env[k] = v
-                imported += 1
-        _save_env(env)
-        for k, v in env.items():
-            os.environ[k] = v
-        return jsonify({'ok': True, 'message': f'Imported {imported} settings'})
-    except Exception as e:
-        return jsonify({'ok': False, 'message': str(e)})
+    data = _body()
+    if not data:
+        return jsonify({'ok': False, 'message': 'Send a JSON object of settings.'}), 400
+    env = _load_env()
+    imported = 0
+    skipped = []
+    for k, v in data.items():
+        if k not in SETTINGS_KEYS:
+            skipped.append(str(k))
+            continue
+        if v in (None, '') or v == '***REDACTED***':
+            continue
+        env[k] = _clean_setting(v)
+        imported += 1
+    _save_env(env)
+    _apply_env(env)
+    message = f'Imported {imported} settings'
+    if skipped:
+        message += f' ({len(skipped)} unknown skipped)'
+    return jsonify({'ok': True, 'message': message, 'skipped': skipped[:20]})
 
 
-# ─── API: Bulk Report Operations ──────────────────────────────────
+# --- API: Bulk Report Operations ---------------------------------------------
 
 @app.route('/api/bulk-delete', methods=['POST'])
 def bulk_delete_reports():
-    names = request.json.get('names', [])
+    names = _body().get('names', [])
+    if not isinstance(names, list):
+        return jsonify({'ok': False, 'message': 'names must be a list'}), 400
     deleted = 0
-    for name in names:
-        for ext in ['.pptx', '.json', '.html', '.pdf', '.csv']:
+    reports = 0
+    for raw in names:
+        name = _safe_report_name(raw)
+        if not name:
+            continue
+        found = False
+        for ext in REPORT_EXTENSIONS:
             path = OUTPUT_DIR / f"{name}{ext}"
             if path.is_file():
                 path.unlink()
                 deleted += 1
-    _log_activity('Bulk delete', f'{len(names)} reports deleted')
-    return jsonify({'ok': True, 'deleted_files': deleted, 'reports': len(names)})
+                found = True
+        if found:
+            reports += 1
+            _report_cache.pop(name, None)
+            _insights_cache.pop(name, None)
+            _favorites.discard(name)
+    _log_activity('Bulk delete', f'{reports} reports deleted')
+    return jsonify({'ok': True, 'deleted_files': deleted, 'reports': reports})
 
 
 @app.route('/api/bulk-export', methods=['POST'])
 def bulk_export_csv():
     """Export multiple reports to a single CSV."""
-    names = request.json.get('names', [])
-    lines = ['Report,Campaign,Type,Status,Impressions,Clicks,CTR,CPC,Spend,Engagements']
+    names = _body().get('names', [])
+    if not isinstance(names, list):
+        return jsonify({'ok': False, 'message': 'names must be a list'}), 400
+    rows = []
     for name in names:
         data = _get_report_data(name)
         if not data:
             continue
         for c in data.get('campaigns', []):
-            cname = (c.get('display_name') or c.get('name', 'Unknown')).replace(',', ' ')
-            lines.append(
-                f'"{name}","{cname}",{c.get("campaign_type","")},{c.get("status","")},'
-                f'{c.get("impressions",0) or 0},{c.get("clicks",0) or 0},'
-                f'{c.get("ctr",0) or 0:.2f},{c.get("cpc",0) or 0:.2f},'
-                f'{c.get("cost_usd",0) or 0:.2f},{c.get("engagements",0) or 0}'
-            )
-    from flask import Response
-    return Response(
-        '\n'.join(lines),
-        mimetype='text/csv',
-        headers={'Content-Disposition': 'attachment; filename=bulk_export.csv'}
-    )
+            rows.append([
+                name, c.get('display_name') or c.get('name', 'Unknown'),
+                c.get('campaign_type', ''), c.get('status', ''),
+                c.get('impressions', 0), c.get('clicks', 0),
+                _ratio_text(c, 'ctr'), _ratio_text(c, 'cpc'),
+                f"{c.get('cost_usd') or 0:.2f}", c.get('engagements', 0),
+            ])
+    return _csv_response(
+        ['Report', 'Campaign', 'Type', 'Status', 'Impressions', 'Clicks', 'CTR', 'CPC',
+         'Spend', 'Engagements'], rows, 'bulk_export.csv')
 
 
-# ─── API: Trends with Date Range ─────────────────────────────────
+# --- API: Trends with Date Range ---------------------------------------------
 
 @app.route('/api/trends')
 def api_trends():
-    """Return trend data, optionally filtered by date range."""
+    """Return trend data, optionally filtered by date range (start and end as YYYY-MM-DD)."""
     trends = _get_trend_data_from_reports()
-    start = request.args.get('start', '')
-    end = request.args.get('end', '')
-    if start or end:
-        filtered = []
-        for t in trends:
-            label = t.get('label', '')
-            if start and label < start:
-                continue
-            if end and label > end:
-                continue
-            filtered.append(t)
-        return jsonify(filtered)
-    return jsonify(trends)
+    start = request.args.get('start', '').strip()
+    end = request.args.get('end', '').strip()
+    for text in (start, end):
+        if text:
+            try:
+                datetime.strptime(text, '%Y-%m-%d')
+            except ValueError:
+                return jsonify({'error': 'Dates must look like 2026-11-30.'}), 400
+    # Each row carries the report date as an ISO date, so text comparison is date order.
+    return jsonify([t for t in trends
+                    if (not start or t['date'] >= start) and (not end or t['date'] <= end)])
 
 
 @app.route('/api/trends-csv')
 def api_trends_csv():
     """Export trend data as CSV."""
-    trends = _get_trend_data_from_reports()
-    lines = ['Report,Campaigns,Impressions,Clicks,CTR,Spend']
-    for t in trends:
-        lines.append(f'"{t["label"]}",{t["campaigns"]},{t["impressions"]},{t["clicks"]},{t["ctr"]},{t["spend"]}')
-    from flask import Response
-    return Response(
-        '\n'.join(lines),
-        mimetype='text/csv',
-        headers={'Content-Disposition': 'attachment; filename=trends_export.csv'}
-    )
+    rows = [[t['name'], t['date'], t['campaigns'], t['impressions'], t['clicks'], t['ctr'], t['spend']]
+            for t in _get_trend_data_from_reports()]
+    return _csv_response(['Report', 'Report date', 'Campaigns', 'Impressions', 'Clicks', 'CTR', 'Spend'],
+                         rows, 'trends_export.csv')
 
 
-# ─── API: Notification Center ────────────────────────────────────
+# --- API: Notification Center ------------------------------------------------
 
 @app.route('/api/notifications')
 def api_notifications():
@@ -1492,7 +2273,7 @@ def clear_notifications():
     return jsonify({'ok': True})
 
 
-# ─── API: Global Search ─────────────────────────────────────────
+# --- API: Global Search ------------------------------------------------------
 
 @app.route('/api/search')
 def api_search():
@@ -1513,7 +2294,7 @@ def api_search():
             })
 
     # Search campaigns within latest report
-    _, latest = _get_latest_report_data()
+    latest_meta, latest = _get_latest_report_data()
     if latest:
         for c in latest.get('campaigns', []):
             name = c.get('display_name') or c.get('name', '')
@@ -1521,14 +2302,16 @@ def api_search():
                 results.append({
                     'type': 'campaign',
                     'title': name,
-                    'subtitle': f"CTR: {c.get('ctr', 0):.2f}% | Spend: ${c.get('cost_usd', 0):,.0f}",
-                    'url': '#',
+                    'subtitle': f"CTR: {(c.get('ctr') or 0):.2f}% | Spend: ${(c.get('cost_usd') or 0):,.0f}",
+                    'url': url_for('campaign_detail', report_name=latest_meta['name'],
+                                   campaign_id=c.get('id', '')),
                 })
 
     # Search pages
     pages = [
         ('Dashboard', url_for('dashboard'), 'home overview'),
         ('Generate Report', url_for('generate'), 'create new report'),
+        ('Import Data', url_for('import_data'), 'import csv json upload file'),
         ('Trends', url_for('trends_page'), 'historical trends charts'),
         ('Compare', url_for('compare_page'), 'compare reports side by side'),
         ('Schedules', url_for('schedule_page'), 'schedule automated reports'),
@@ -1545,7 +2328,7 @@ def api_search():
     return jsonify(results[:15])
 
 
-# ─── API: Download Report as ZIP ──────────────────────────────────
+# --- API: Download Report as ZIP ---------------------------------------------
 
 @app.route('/api/download-zip/<report_name>')
 def download_zip(report_name):
@@ -1566,7 +2349,7 @@ def download_zip(report_name):
     return send_file(buf, as_attachment=True, download_name=f"{report_name}.zip", mimetype='application/zip')
 
 
-# ─── API: Reset Settings to Defaults ─────────────────────────────
+# --- API: Reset Settings to Defaults -----------------------------------------
 
 @app.route('/api/reset-settings', methods=['POST'])
 def reset_settings():
@@ -1582,24 +2365,27 @@ def reset_settings():
         'COMPANY_NAME': '', 'THEME': 'linkedin', 'WEBHOOK_API_KEY': '',
     }
     _save_env(defaults)
+    _apply_env(defaults)
     _log_activity('Settings reset', 'All settings reset to defaults')
     return jsonify({'ok': True, 'message': 'Settings reset to defaults'})
 
 
-# ─── Routes: Report Rename ────────────────────────────────────────
+# --- Routes: Report Rename ---------------------------------------------------
 
 @app.route('/api/rename-report', methods=['POST'])
 def rename_report():
-    old_name = request.json.get('old_name', '')
-    new_name = request.json.get('new_name', '').strip()
-    new_name = "".join(c for c in new_name if c.isalnum() or c in ' _-').strip().replace(' ', '_')
+    body = _body()
+    old_name = _safe_report_name(body.get('old_name', ''))
+    new_name = _safe_base_name(str(body.get('new_name', '') or ''))
     if not old_name or not new_name:
         return jsonify({'ok': False, 'message': 'Both old and new names required'})
     if old_name == new_name:
         return jsonify({'ok': False, 'message': 'Names are the same'})
+    if any((OUTPUT_DIR / f"{new_name}{ext}").exists() for ext in REPORT_EXTENSIONS):
+        return jsonify({'ok': False, 'message': 'A report with that name already exists'})
 
     renamed = []
-    for ext in ['.pptx', '.json', '.html', '.pdf', '.csv']:
+    for ext in REPORT_EXTENSIONS:
         old_path = OUTPUT_DIR / f"{old_name}{ext}"
         new_path = OUTPUT_DIR / f"{new_name}{ext}"
         if old_path.is_file():
@@ -1607,19 +2393,29 @@ def rename_report():
             renamed.append(ext)
 
     if renamed:
+        # Notes, comments and the rest follow the report to its new name.
+        for box in (_comments, _notes, _versions, _insights_cache):
+            if old_name in box:
+                box[new_name] = box.pop(old_name)
+        if old_name in _favorites:
+            _favorites.discard(old_name)
+            _favorites.add(new_name)
+        _report_cache.pop(old_name, None)
         _push_undo('rename_report', {'old_name': old_name, 'new_name': new_name})
         _log_activity('Report renamed', f'{old_name} -> {new_name}')
         return jsonify({'ok': True, 'renamed': renamed, 'new_name': new_name})
     return jsonify({'ok': False, 'message': 'No files found'}), 404
 
 
-# ─── Routes: Duplicate Report ─────────────────────────────────────
+# --- Routes: Duplicate Report ------------------------------------------------
 
 @app.route('/api/duplicate-report/<report_name>', methods=['POST'])
 def duplicate_report(report_name):
     import shutil
     ts = datetime.now().strftime('%H%M%S')
     new_name = f"{report_name}_copy_{ts}"
+    if not _safe_report_name(new_name):
+        return jsonify({'ok': False, 'message': 'That report name is too long to copy'}), 400
     copied = []
     for ext in ['.pptx', '.json', '.html', '.pdf']:
         src = OUTPUT_DIR / f"{report_name}{ext}"
@@ -1634,7 +2430,7 @@ def duplicate_report(report_name):
     return jsonify({'ok': False, 'message': 'No files found'}), 404
 
 
-# ─── Routes: ROI Calculator ──────────────────────────────────────
+# --- Routes: ROI Calculator --------------------------------------------------
 
 @app.route('/roi/<report_name>')
 def roi_calculator(report_name):
@@ -1648,7 +2444,7 @@ def roi_calculator(report_name):
                            campaigns=campaigns, agg=agg)
 
 
-# ─── Routes: Budget Pacing ───────────────────────────────────────
+# --- Routes: Budget Pacing ---------------------------------------------------
 
 @app.route('/pacing/<report_name>')
 def budget_pacing(report_name):
@@ -1662,7 +2458,17 @@ def budget_pacing(report_name):
                            campaigns=campaigns, agg=agg)
 
 
-# ─── Routes: Creative Gallery ────────────────────────────────────
+# --- Routes: Creative Gallery ------------------------------------------------
+
+def _creative_image_url(value):
+    """A link the browser can load for a creative image, or None."""
+    text = str(value or '').strip()
+    if text.lower().startswith(('http://', 'https://')):
+        return text
+    if text.startswith('samples/') and '..' not in text and (BASE_DIR / text).is_file():
+        return url_for('sample_file', sample_path=text[len('samples/'):])
+    return None
+
 
 @app.route('/creatives/<report_name>')
 def creative_gallery(report_name):
@@ -1674,14 +2480,17 @@ def creative_gallery(report_name):
     creatives = []
     for c in campaigns:
         for cr in c.get('creatives', []):
-            cr['campaign_name'] = c.get('display_name', c.get('name', 'Unknown'))
-            cr['campaign_id'] = c.get('id', '')
-            creatives.append(cr)
+            item = dict(cr)
+            item['campaign_name'] = c.get('display_name', c.get('name', 'Unknown'))
+            item['campaign_id'] = c.get('id', '')
+            item['image_url'] = _creative_image_url(item.get('image_url'))
+            item['thumbnail_url'] = _creative_image_url(item.get('thumbnail_url'))
+            creatives.append(item)
     return render_template('creatives.html', report_name=report_name,
                            creatives=creatives, campaigns=campaigns)
 
 
-# ─── Routes: API Documentation ───────────────────────────────────
+# --- Routes: API Documentation -----------------------------------------------
 
 @app.route('/api-docs')
 def api_docs():
@@ -1701,14 +2510,15 @@ def api_docs():
     return render_template('api_docs.html', routes=routes)
 
 
-# ─── API: Report Comments ────────────────────────────────────────
+# --- API: Report Comments ----------------------------------------------------
 
 @app.route('/api/comments/<report_name>', methods=['GET', 'POST'])
 def report_comments(report_name):
     if request.method == 'POST':
-        text = request.json.get('text', '').strip()
-        author = request.json.get('author', 'Anonymous').strip()
-        parent_id = request.json.get('parent_id')
+        body = _body()
+        text = str(body.get('text', '') or '').strip()[:2000]
+        author = str(body.get('author', '') or '').strip()[:60] or 'Anonymous'
+        parent_id = body.get('parent_id')
         if not text:
             return jsonify({'ok': False, 'message': 'Comment text required'})
         comment = {
@@ -1742,28 +2552,42 @@ def delete_comment(report_name, comment_id):
     return jsonify({'ok': True})
 
 
-# ─── API: Report Versioning ──────────────────────────────────────
+# --- API: Report Versioning --------------------------------------------------
 
 @app.route('/api/versions/<report_name>')
 def report_versions(report_name):
     return jsonify(_versions.get(report_name, []))
 
 
-# ─── API: Account Profiles ───────────────────────────────────────
+# --- API: Account Profiles ---------------------------------------------------
+
+def _public_profile(profile):
+    """A saved profile without its access token."""
+    return {
+        'id': profile.get('id'), 'name': profile.get('name'),
+        'account_id': profile.get('account_id'), 'created': profile.get('created'),
+        'has_token': bool(profile.get('access_token')),
+    }
+
 
 @app.route('/api/profiles', methods=['GET', 'POST'])
 def account_profiles():
     if request.method == 'POST':
+        body = _body()
+        name = str(body.get('name', '') or '').strip()[:60]
+        account_id = str(body.get('account_id', '') or '').strip()
+        if not name or not account_id:
+            return jsonify({'ok': False, 'message': 'Name and Account ID required'}), 400
         profile = {
-            'id': f"prof_{int(time.time())}",
-            'name': request.json.get('name', 'Default'),
-            'access_token': request.json.get('access_token', ''),
-            'account_id': request.json.get('account_id', ''),
+            'id': f"prof_{int(time.time() * 1000)}",
+            'name': name,
+            'access_token': str(body.get('access_token', '') or '').strip(),
+            'account_id': account_id,
             'created': datetime.now().strftime('%d %b %Y'),
         }
         _account_profiles.append(profile)
-        return jsonify({'ok': True, 'profile': profile})
-    return jsonify(_account_profiles)
+        return jsonify({'ok': True, 'profile': _public_profile(profile)})
+    return jsonify([_public_profile(p) for p in _account_profiles])
 
 
 @app.route('/api/profiles/<profile_id>/activate', methods=['POST'])
@@ -1771,11 +2595,10 @@ def activate_profile(profile_id):
     for p in _account_profiles:
         if p['id'] == profile_id:
             env = _load_env()
-            env['LINKEDIN_ACCESS_TOKEN'] = p['access_token']
-            env['LINKEDIN_ACCOUNT_ID'] = p['account_id']
+            env['LINKEDIN_ACCESS_TOKEN'] = p.get('access_token', '')
+            env['LINKEDIN_ACCOUNT_ID'] = p.get('account_id', '')
             _save_env(env)
-            os.environ['LINKEDIN_ACCESS_TOKEN'] = p['access_token']
-            os.environ['LINKEDIN_ACCOUNT_ID'] = p['account_id']
+            _apply_env(env)
             _log_activity('Profile activated', p['name'])
             return jsonify({'ok': True, 'message': f'Switched to profile: {p["name"]}'})
     return jsonify({'ok': False, 'message': 'Profile not found'}), 404
@@ -1783,18 +2606,17 @@ def activate_profile(profile_id):
 
 @app.route('/api/profiles/<profile_id>', methods=['DELETE'])
 def delete_profile(profile_id):
-    global _account_profiles
-    _account_profiles = [p for p in _account_profiles if p['id'] != profile_id]
+    _account_profiles[:] = [p for p in _account_profiles if p['id'] != profile_id]
     return jsonify({'ok': True})
 
 
-# ─── API: Data Retention ─────────────────────────────────────────
+# --- API: Data Retention -----------------------------------------------------
 
 @app.route('/api/data-retention', methods=['POST'])
 def apply_data_retention():
     """Delete reports older than N days."""
     try:
-        days = int(request.json.get('days', 90))
+        days = int(_body().get('days', 90))
     except (ValueError, TypeError):
         return jsonify({'ok': False, 'error': 'Invalid days value'}), 400
     if days < 1:
@@ -1803,22 +2625,23 @@ def apply_data_retention():
     deleted = 0
     if OUTPUT_DIR.is_dir():
         for f in OUTPUT_DIR.iterdir():
-            if f.is_file() and f.stat().st_mtime < cutoff:
+            # Only report files are removed, never anything else kept in the folder.
+            if f.is_file() and f.suffix in REPORT_EXTENSIONS and f.stat().st_mtime < cutoff:
                 f.unlink()
                 deleted += 1
+    _report_cache.clear()
     _log_activity('Data retention applied', f'Deleted {deleted} files older than {days} days')
     return jsonify({'ok': True, 'deleted': deleted, 'days': days})
 
 
-# ─── API: Report Sharing (Public Links) ──────────────────────────
-
-_shared_links = {}
+# --- API: Report Sharing (Public Links) --------------------------------------
 
 @app.route('/api/share/<report_name>', methods=['POST'])
 def create_share_link(report_name):
     """Generate a shareable token for a report."""
-    import hashlib
-    token = hashlib.sha256(f"{report_name}_{time.time()}".encode()).hexdigest()[:16]
+    if _load_report(report_name) is None:
+        return jsonify({'ok': False, 'message': 'Report not found'}), 404
+    token = secrets.token_urlsafe(12)
     _shared_links[token] = {
         'report_name': report_name,
         'created': datetime.now().strftime('%d %b %Y, %I:%M %p'),
@@ -1851,7 +2674,7 @@ def view_shared_report(token):
                            campaigns=campaigns, agg=agg, shared=True)
 
 
-# ─── API: Undo Operations ────────────────────────────────────────
+# --- API: Undo Operations ----------------------------------------------------
 
 def _push_undo(action, data):
     _undo_stack.append({
@@ -1898,21 +2721,35 @@ def undo_stack():
     return jsonify([{'action': u['action'], 'time': u['time']} for u in reversed(_undo_stack)])
 
 
-# Load .env on startup
-if ENV_PATH.is_file():
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(str(ENV_PATH), override=True)
-    except ImportError:
-        for k, v in _load_env().items():
-            os.environ.setdefault(k, v)
+def run_settings():
+    """Host, port and debug switch for `python app.py`.
+
+    The debugger is off unless FLASK_DEBUG=true is set on your own computer.
+    It is never on in demo mode, on a hosted server, or when the app listens
+    on a network address (FLASK_HOST, as in the Docker image), because the
+    debugger page lets a visitor run code.
+    """
+    hosted = bool(os.environ.get('RENDER')) or bool(os.environ.get('PORT'))
+    port = int(os.environ.get('PORT') or os.environ.get('FLASK_PORT') or 5000)
+    host = os.environ.get('FLASK_HOST') or ('0.0.0.0' if hosted else '127.0.0.1')
+    local_only = host in ('127.0.0.1', 'localhost', '::1')
+    debug = _flag('FLASK_DEBUG', False) and local_only and not hosted and not demo_mode()
+    return host, port, debug
 
 
 if __name__ == '__main__':
     OUTPUT_DIR.mkdir(exist_ok=True)
-    host = os.environ.get('FLASK_HOST', '0.0.0.0')
-    port = int(os.environ.get('PORT', os.environ.get('FLASK_PORT', 5000)))
-    debug = os.environ.get('FLASK_DEBUG', 'true').lower() == 'true'
-    print(f"\n  LinkedIn Report Automation Dashboard")
-    print(f"  Open http://localhost:{port} in your browser\n")
+    host, port, debug = run_settings()
+    # With the reloader on, only the child process should run background work.
+    if not debug or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+        start_scheduler()
+        if (OUTPUT_DIR / f'{DEMO_REPORT_NAME}.json').is_file():
+            # Build the sample PowerPoint in the background so the download is instant.
+            threading.Thread(target=lambda: _build_deck(DEMO_REPORT_NAME, include_ai=False),
+                             name='sample-deck', daemon=True).start()
+    print("\n  LinkedIn Report Automation Dashboard")
+    print(f"  Open http://localhost:{port} in your browser")
+    if demo_mode():
+        print("  Demo mode: read-only, sample data only")
+    print()
     app.run(host=host, port=port, debug=debug)

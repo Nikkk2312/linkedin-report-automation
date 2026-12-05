@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Import Data - LinkedIn Report Automation{% endblock %}
+{% block page_title %}Import Data{% endblock %}
+{% block breadcrumb %}<a href="{{ url_for('dashboard') }}">Dashboard</a> / Import Data{% endblock %}
+
+{% block content %}
+<div class="alert alert-info">
+  <span>No LinkedIn account or API token needed. Upload a CSV of campaign numbers and get the same dashboard pages and PowerPoint deck.</span>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-bottom:14px;">Upload a file</h3>
+    {% if demo_mode %}
+    <p style="color:var(--muted);">Uploads are turned off in this read-only demo. Run the app on your own computer to import your own file. The <a href="{{ url_for('load_demo') }}">sample report</a> shows what you get.</p>
+    {% else %}
+    <form method="POST" action="{{ url_for('import_data') }}" enctype="multipart/form-data">
+      <div class="form-group">
+        <label>CSV or JSON file</label>
+        <input type="file" name="file" accept=".csv,.tsv,.txt,.json" required>
+        <div class="hint">CSV: one row per campaign, or one row per campaign per month. JSON: a file in this app's own report format. Up to 8 MB.</div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Account or brand name <span class="hint" style="display:inline;">(optional)</span></label>
+          <input type="text" name="account_name" maxlength="80" placeholder="Shown on the title slide">
+        </div>
+        <div class="form-group">
+          <label>Report name <span class="hint" style="display:inline;">(optional)</span></label>
+          <input type="text" name="report_title" maxlength="80" placeholder="Letters, numbers, spaces">
+        </div>
+      </div>
+      <div style="margin-bottom:14px;display:flex;gap:24px;flex-wrap:wrap;">
+        <label class="checkbox-label"><input type="checkbox" name="generate_html"> Also make the HTML report</label>
+        <label class="checkbox-label"><input type="checkbox" name="include_ai"> Add the AI insights slide (needs an AI model set up)</label>
+      </div>
+      <button type="submit" class="btn btn-primary">Build report</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3 style="margin-bottom:14px;">Try it with sample files</h3>
+    <p style="margin-bottom:12px;">Both files hold made-up numbers for a fictional company.</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;">
+      <a href="{{ url_for('sample_file', sample_path='sample_campaigns.csv') }}" class="btn btn-outline btn-sm" download>Download the sample CSV</a>
+      <a href="{{ url_for('load_demo') }}" class="btn btn-outline btn-sm">Open the sample report</a>
+    </div>
+    <p style="color:var(--muted);font-size:15px;">A CSV holds totals only, so pages that need extra detail (audience breakdowns, creatives, video and lead form steps) stay empty for a CSV report. The sample report has all of them filled in.</p>
+  </div>
+</div>
+
+<div class="card">
+  <h3 style="margin-bottom:14px;">CSV columns</h3>
+  <p style="margin-bottom:12px;">Column names are matched loosely. Capitals, spaces and underscores do not matter, so "Campaign Name" and "Total Spent" both work.</p>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Column</th><th>Needed</th><th>Also accepted</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><strong>campaign</strong></td><td>Yes</td><td>campaign name, name</td><td>Rows with the same name are added together</td></tr>
+        <tr><td><strong>impressions</strong></td><td>Yes</td><td></td><td>Whole number</td></tr>
+        <tr><td><strong>clicks</strong></td><td>Yes</td><td></td><td>Whole number</td></tr>
+        <tr><td>spend</td><td>No</td><td>cost, total spent, amount spent</td><td>In US dollars. "$1,234.50" is fine</td></tr>
+        <tr><td>engagements</td><td>No</td><td>total engagements</td><td></td></tr>
+        <tr><td>likes, comments, shares, follows, reactions</td><td>No</td><td></td><td></td></tr>
+        <tr><td>leads</td><td>No</td><td>one click leads</td><td>Lead gen form leads</td></tr>
+        <tr><td>conversions</td><td>No</td><td></td><td></td></tr>
+        <tr><td>video_views</td><td>No</td><td>views</td><td></td></tr>
+        <tr><td>video_completions</td><td>No</td><td>completed views</td><td>Needed for the completion rate</td></tr>
+        <tr><td>type, status, geo, start_date</td><td>No</td><td>objective, location</td><td>Text shown beside the campaign</td></tr>
+        <tr><td>month</td><td>No</td><td>period</td><td>"2026-06" or "Jun 2026". Fills the trend charts</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p style="margin-top:12px;color:var(--muted);font-size:15px;">Rates and costs per result (CTR, CPC, CPM, engagement rate, cost per lead) are worked out from these counts, so do not add them as columns.</p>
+</div>
+{% endblock %}

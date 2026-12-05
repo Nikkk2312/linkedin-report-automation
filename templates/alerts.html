@@ -12,6 +12,7 @@
         <h3>Configured Alerts</h3>
         <span class="badge badge-info">{{ alerts|length }} total</span>
       </div>
+      <p class="hint" style="margin-bottom:10px;">Alerts are checked against the whole report each time a new report is made. A fired alert shows up in the notification bell. Email and Slack are also used when they are set up in Settings.</p>
       {% if alerts %}
       {% for a in alerts %}
       <div style="display:flex;align-items:center;gap:12px;padding:12px 0;{% if not loop.last %}border-bottom:1px solid var(--border);{% endif %}" id="alert-{{ a.id }}">
@@ -28,6 +29,8 @@
             {% if a.notify_slack %} &middot; Slack notification{% endif %}
             &middot; Created {{ a.created }}
           </div>
+          {% if a.last_triggered %}<div style="font-size:14px;color:var(--danger);margin-top:2px;">Last fired {{ a.last_triggered }}: {{ a.last_message }}</div>
+          {% else %}<div style="font-size:14px;color:var(--muted);margin-top:2px;">Has not fired yet</div>{% endif %}
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
           <button class="btn btn-outline btn-sm" onclick="toggleAlert('{{ a.id }}', this)">
@@ -88,7 +91,7 @@
         </div>
         <div class="form-group">
           <label>Email Notification <span class="hint" style="display:inline;">(comma-separated)</span></label>
-          <input type="text" name="notify_email" placeholder="team@company.com">
+          <input type="text" name="notify_email" placeholder="team@example.com">
         </div>
         <div style="margin-bottom:14px;">
           <label class="checkbox-label"><input type="checkbox" name="notify_slack"> Also notify via Slack</label>

@@ -14,18 +14,20 @@
   <div class="funnel" id="mainFunnel">
     {% set steps = [
       ('Impressions', agg.total_imp, '#0A66C2'),
-      ('Clicks', agg.total_clicks, '#004B87'),
       ('Engagements', agg.total_eng, '#F5A623'),
+      ('Clicks', agg.total_clicks, '#004B87'),
       ('Leads', agg.total_leads, '#057A42'),
     ] %}
     {% for label, value, color in steps %}
     {% if value > 0 or loop.first %}
     <div class="funnel-step">
-      <div class="funnel-label">{{ label }}</div>
-      <div class="funnel-bar" style="width:{{ (value / agg.total_imp * 100) if agg.total_imp else 0 }}%;background:{{ color }};min-width:{{ 100 - loop.index0 * 20 }}%;">
-        {{ '{:,}'.format(value) }}
+      <div class="funnel-label" style="width:120px;flex:none;">{{ label }}</div>
+      <div style="flex:1;min-width:0;">
+        <div class="funnel-bar" style="width:{{ 100 - loop.index0 * 20 }}%;background:{{ color }};">
+          {{ '{:,}'.format(value) }}
+        </div>
       </div>
-      <div class="funnel-value">
+      <div class="funnel-value" style="width:170px;flex:none;">
         {% if not loop.first and agg.total_imp %}
         {{ '{:.2f}'.format(value / agg.total_imp * 100) }}% of impressions
         {% endif %}
@@ -35,13 +37,14 @@
     <div class="funnel-arrow">
       {% if loop.index < steps|length %}
       {% set next_val = steps[loop.index][1] %}
-      {% if value > 0 %}&#9660; {{ '{:.1f}'.format(next_val / value * 100) }}% conversion{% endif %}
+      {% if value > 0 and next_val > 0 %}&#9660; {{ '{:.1f}'.format(next_val / value * 100) }}% of the step above{% endif %}
       {% endif %}
     </div>
     {% endif %}
     {% endif %}
     {% endfor %}
   </div>
+  <p class="hint" style="margin-top:10px;">Bar widths show the order of the steps, not the size of the numbers. Engagements are clicks, reactions, comments, shares and follows together, so clicks are one part of them.</p>
 </div>
 
 <!-- Conversion Rates -->
@@ -64,8 +67,8 @@
   </div>
   <div class="kpi-card">
     <div class="kpi-label">Cost per Lead</div>
-    <div class="kpi-value">${{ '{:.2f}'.format(agg.total_spend / agg.total_leads if agg.total_leads else 0) }}</div>
-    <div class="kpi-sub">Total spend / leads</div>
+    <div class="kpi-value">${{ '{:.2f}'.format(agg.cost_per_lead) }}</div>
+    <div class="kpi-sub">Spend of campaigns with leads / leads</div>
   </div>
   {% endif %}
   <div class="kpi-card">

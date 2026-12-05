@@ -50,6 +50,7 @@
       <div style="font-size:16px;font-weight:600;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
         {{ cr.get('campaign_name', 'Unknown')[:35] }}
       </div>
+      {% if cr.get('name') %}<div style="font-size:14px;color:var(--muted);margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ cr.get('name')[:45] }}</div>{% endif %}
       {% if cr.get('type') or cr.get('creative_type') %}
       <span class="badge badge-info" style="margin-bottom:8px;">{{ cr.get('type') or cr.get('creative_type', 'Unknown') }}</span>
       {% endif %}
@@ -69,10 +70,12 @@
             {{ '{:.2f}'.format(cr.get('ctr', 0) or 0) }}%
           </div>
         </div>
+        {% if cr.get('totalEngagements') is not none or cr.get('engagements') is not none %}
         <div>
           <div style="font-size:14px;color:var(--muted);text-transform:uppercase;">Engagements</div>
           <div style="font-size:16px;font-weight:700;">{{ '{:,}'.format(cr.get('totalEngagements', 0) or cr.get('engagements', 0) or 0) }}</div>
         </div>
+        {% endif %}
       </div>
 
       {% if cr.get('likes') is not none or cr.get('shares') is not none %}

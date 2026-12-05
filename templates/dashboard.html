@@ -9,7 +9,8 @@
 <!-- Onboarding Wizard -->
 <div class="card" style="border-left:4px solid var(--primary);padding:28px;">
   <h3 style="font-size:20px;margin-bottom:16px;color:var(--text);text-transform:none;letter-spacing:0;">Welcome to LinkedIn Report Automation</h3>
-  <p style="color:var(--muted);margin-bottom:20px;font-size:15px;">Get started in 3 simple steps:</p>
+  <p style="margin-bottom:16px;font-size:15px;">No LinkedIn account yet? <a href="{{ url_for('load_demo') }}" class="btn btn-primary btn-sm">Open the sample report</a> <a href="{{ url_for('import_data') }}" class="btn btn-outline btn-sm">Import a CSV file</a></p>
+  <p style="color:var(--muted);margin-bottom:20px;font-size:15px;">Or connect LinkedIn in 3 simple steps:</p>
   <div class="kpi-grid" style="grid-template-columns:repeat(3, 1fr);gap:16px;">
     <div class="card" style="text-align:center;padding:20px;border:2px dashed var(--border);">
       <div style="font-size:28px;margin-bottom:8px;">1&#65039;&#8419;</div>
@@ -31,10 +32,13 @@
     </div>
   </div>
 </div>
-{% elif not has_token or not has_account %}
-<div class="alert alert-warning" style="justify-content:space-between;">
-  <span>&#9888; Configure LinkedIn API credentials to start generating reports.</span>
-  <a href="{{ url_for('settings') }}" class="btn btn-primary btn-sm">Setup Now</a>
+{% elif (not has_token or not has_account) and not demo_mode %}
+<div class="alert alert-info" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
+  <span>No LinkedIn account is connected. The sample report below uses made-up data so you can try every page. For your own numbers, import a CSV file or add your LinkedIn API details.</span>
+  <span style="display:flex;gap:8px;">
+    <a href="{{ url_for('import_data') }}" class="btn btn-primary btn-sm">Import Data</a>
+    <a href="{{ url_for('settings') }}" class="btn btn-outline btn-sm">Settings</a>
+  </span>
 </div>
 {% endif %}
 
@@ -112,7 +116,7 @@
     <span class="kpi-info">&#9432;</span>
     <div class="kpi-label">Leads</div>
     <div class="kpi-value">{{ '{:,}'.format(kpis.total_leads) }}</div>
-    <div class="kpi-sub">${{ '{:.2f}'.format(kpis.total_spend / kpis.total_leads if kpis.total_leads else 0) }} CPL</div>
+    <div class="kpi-sub">${{ '{:.2f}'.format(kpis.cost_per_lead) }} cost per lead</div>
   </div>
   {% endif %}
   <div class="kpi-card" data-tooltip="CPM = cost per 1000 impressions. Benchmark: $33.80">
@@ -231,7 +235,7 @@
             <button class="btn btn-ghost btn-sm fav-star" data-name="{{ r.name }}" onclick="toggleFav(this)" style="font-size:14px;padding:2px 4px;">&#9734;</button>
             <a href="{{ url_for('view_report', report_name=r.name) }}" style="color:var(--primary);text-decoration:none;font-weight:600;">{{ r.name[:40] }}</a>
           </td>
-          <td style="color:var(--muted);">{{ r.date }}</td>
+          <td style="color:var(--muted);white-space:nowrap;">{% set when = (r.date or '').split(', ') %}{{ when[0] }}{% if when|length > 1 %}<br>{{ when[1] }}{% endif %}</td>
           <td>{{ r.get('campaign_count', '-') }}</td>
           <td>{{ '{:,}'.format(r.get('total_impressions', 0)|int) if r.get('total_impressions') else '-' }}</td>
           <td>{{ '${:,.0f}'.format(r.get('total_spend', 0)) if r.get('total_spend') else '-' }}</td>

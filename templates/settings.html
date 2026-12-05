@@ -68,10 +68,10 @@
         <div class="form-group">
           <label>Provider</label>
           <select name="AI_PROVIDER" onchange="toggleAI(this.value)">
-            <option value="ollama" {% if env.get('OLLAMA_ENABLED','true') == 'true' %}selected{% endif %}>Ollama (Free, Local, Private)</option>
-            <option value="anthropic" {% if env.get('OLLAMA_ENABLED') == 'false' and env.get('ANTHROPIC_API_KEY') %}selected{% endif %}>Claude API (Best Quality)</option>
-            <option value="openai" {% if env.get('OLLAMA_ENABLED') == 'false' and env.get('OPENAI_API_KEY') and not env.get('ANTHROPIC_API_KEY') %}selected{% endif %}>OpenAI API</option>
-            <option value="none" {% if env.get('AI_INSIGHTS_ENABLED') == 'false' %}selected{% endif %}>Disabled</option>
+            <option value="ollama" {% if ai_provider == 'ollama' %}selected{% endif %}>Ollama (Free, Local, Private)</option>
+            <option value="anthropic" {% if ai_provider == 'anthropic' %}selected{% endif %}>Claude API (Best Quality)</option>
+            <option value="openai" {% if ai_provider == 'openai' %}selected{% endif %}>OpenAI API</option>
+            <option value="none" {% if ai_provider == 'none' %}selected{% endif %}>Disabled</option>
           </select>
         </div>
         <div id="ollamaFields">
@@ -128,7 +128,7 @@
         </div>
         <div class="form-group">
           <label>Default Recipients <span class="hint" style="display:inline;">(comma-separated)</span></label>
-          <input type="text" name="REPORT_RECIPIENTS" value="{{ env.get('REPORT_RECIPIENTS', '') }}" placeholder="team@company.com, boss@company.com">
+          <input type="text" name="REPORT_RECIPIENTS" value="{{ env.get('REPORT_RECIPIENTS', '') }}" placeholder="team@example.com, lead@example.com">
         </div>
       </div>
       <div class="card">
@@ -259,7 +259,8 @@ async function testLinkedIn() {
   var token = document.querySelector('[name=LINKEDIN_ACCESS_TOKEN]').value;
   var acct = document.querySelector('[name=LINKEDIN_ACCOUNT_ID]').value;
   try {
-    var r = await fetch('/api/test-linkedin?token=' + encodeURIComponent(token) + '&account=' + acct);
+    var r = await fetch('/api/test-linkedin', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token: token, account: acct})});
     var d = await r.json();
     s.textContent = d.ok ? '\u2713 ' + d.message : '\u2717 ' + d.message;
     s.style.color = d.ok ? 'var(--success)' : 'var(--danger)';

@@ -15,6 +15,11 @@
 {% endblock %}
 
 {% block content %}
+{% if report.is_sample_data and not demo_mode %}
+<div class="alert alert-info">
+  <span>Sample report. Every name and number on these pages is made up{% if report.account_name %} ({{ report.account_name }}){% endif %}.</span>
+</div>
+{% endif %}
 <!-- Quick Nav -->
 <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
   <a href="{{ url_for('demographics', report_name=report_name) }}" class="btn btn-outline btn-sm">&#128101; Demographics</a>
@@ -98,7 +103,7 @@
     <span class="kpi-info">&#9432;</span>
     <div class="kpi-label">Leads</div>
     <div class="kpi-value">{{ '{:,}'.format(agg.total_leads) }}</div>
-    <div class="kpi-sub">${{ '{:.2f}'.format(agg.total_spend / agg.total_leads if agg.total_leads else 0) }} CPL</div>
+    <div class="kpi-sub">${{ '{:.2f}'.format(agg.cost_per_lead) }} cost per lead</div>
   </div>
   {% endif %}
   {% if agg.total_video > 0 %}
@@ -224,8 +229,8 @@
           </td>
           <td style="text-align:right;">{{ '{:,}'.format(imp) }}</td>
           <td style="text-align:right;">{{ '{:,}'.format(c.get('clicks', 0) or 0) }}</td>
-          <td style="text-align:right;color:{% if ctr >= 0.56 %}var(--success){% elif ctr < 0.3 %}var(--danger){% else %}var(--text){% endif %}">{{ '{:.2f}'.format(ctr) }}%</td>
-          <td style="text-align:right;">${{ '{:.2f}'.format(cpc) }}</td>
+          <td style="text-align:right;color:{% if ctr >= 0.56 %}var(--success){% elif ctr < 0.3 %}var(--danger){% else %}var(--text){% endif %}">{% if c.get('ctr_available', True) %}{{ '{:.2f}'.format(ctr) }}%{% else %}N/A{% endif %}</td>
+          <td style="text-align:right;">{% if c.get('cpc_available', True) %}${{ '{:.2f}'.format(cpc) }}{% else %}N/A{% endif %}</td>
           <td style="text-align:right;">${{ '{:,.2f}'.format(c.get('cost_usd', 0) or 0) }}</td>
           <td style="text-align:right;">{{ '{:,}'.format(eng) }}</td>
           <td style="text-align:right;">{{ c.get('likes', 0) or 0 }}</td>
@@ -281,7 +286,7 @@
     <h3>Email Report</h3>
     <div class="form-group" style="margin-top:14px;">
       <label>Recipients (comma-separated)</label>
-      <input type="text" id="emailRecipients" placeholder="team@company.com, boss@company.com">
+      <input type="text" id="emailRecipients" placeholder="team@example.com, lead@example.com">
     </div>
     <div style="display:flex;gap:10px;">
       <button class="btn btn-primary" onclick="sendEmail()">Send Report</button>
@@ -442,7 +447,7 @@ function exportChart(canvasId, name) {
     var el = document.getElementById('dataQuality');
     var cls = d.score >= 80 ? 'alert-success' : d.score >= 50 ? 'alert-warning' : 'alert-error';
     var html = '<div class="alert ' + cls + '" style="justify-content:space-between;"><div>';
-    html += '<strong>Data Quality: ' + d.score + '/100</strong> &mdash; ';
+    html += '<strong>Data Quality: ' + d.score + '/100</strong>: ';
     html += d.issues.map(function(i) { return i.message; }).join(' | ');
     html += '</div></div>';
     el.innerHTML = html;
@@ -578,7 +583,7 @@ loadComments();
     });
     el.innerHTML = html;
   } catch(e) {
-    document.getElementById('versionsContainer').innerHTML = '<span>Version tracking available for new reports.</span>';
+    document.getElementById('versionsContainer').innerHTML = '<span>Version history starts with the next report you make.</span>';
   }
 })();
 

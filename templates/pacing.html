@@ -58,6 +58,16 @@ var campaigns = {{ campaigns|tojson }};
 var totalActualSpend = {{ agg.total_spend }};
 var gaugeChart = null, projChart = null;
 
+// Charts are drawn on a canvas, which cannot read CSS variables. Look the colour up first.
+function cssColor(value) {
+  var m = /^var\((--[\w-]+)\)$/.exec(value);
+  if (!m) return value;
+  return getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim() || '#888888';
+}
+function money(value) {
+  return value.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+}
+
 function recalcPacing() {
   var period = parseInt(document.getElementById('periodDays').value) || 30;
   var elapsed = parseInt(document.getElementById('daysElapsed').value) || 1;
@@ -79,12 +89,12 @@ function recalcPacing() {
 
   // KPIs
   document.getElementById('pacingKpis').innerHTML =
-    '<div class="kpi-card"><div class="kpi-label">Daily Spend Rate</div><div class="kpi-value">$' + dailyRate.toFixed(2) + '</div><div class="kpi-sub">per day</div></div>' +
+    '<div class="kpi-card"><div class="kpi-label">Daily Spend Rate</div><div class="kpi-value">$' + money(dailyRate) + '</div><div class="kpi-sub">per day</div></div>' +
     '<div class="kpi-card"><div class="kpi-label">Budget Used</div><div class="kpi-value">' + budgetUsed.toFixed(1) + '%</div><div class="kpi-sub">$' + totalActualSpend.toLocaleString(undefined,{maximumFractionDigits:0}) + ' / $' + budget.toLocaleString(undefined,{maximumFractionDigits:0}) + '</div></div>' +
     '<div class="kpi-card"><div class="kpi-label">Pacing</div><div class="kpi-value" style="color:' + pacingColor + ';">' + pacingPct.toFixed(0) + '%</div><div class="kpi-sub">' + pacingStatus + '</div></div>' +
     '<div class="kpi-card"><div class="kpi-label">Projected Total</div><div class="kpi-value" style="color:' + (projectedTotal <= budget * 1.1 ? 'var(--success)' : 'var(--danger)') + ';">$' + projectedTotal.toLocaleString(undefined,{maximumFractionDigits:0}) + '</div><div class="kpi-sub">at current rate</div></div>' +
     '<div class="kpi-card"><div class="kpi-label">Budget Remaining</div><div class="kpi-value">$' + Math.max(0, budgetRemaining).toLocaleString(undefined,{maximumFractionDigits:0}) + '</div><div class="kpi-sub">' + remaining + ' days left</div></div>' +
-    '<div class="kpi-card"><div class="kpi-label">Recommended Daily</div><div class="kpi-value">$' + dailyBudgetRemaining.toFixed(2) + '</div><div class="kpi-sub">to stay on budget</div></div>';
+    '<div class="kpi-card"><div class="kpi-label">Recommended Daily</div><div class="kpi-value">$' + money(dailyBudgetRemaining) + '</div><div class="kpi-sub">to stay on budget</div></div>';
 
   // Gauge chart
   if (gaugeChart) gaugeChart.destroy();
@@ -92,11 +102,11 @@ function recalcPacing() {
     type: 'doughnut',
     data: {
       labels: ['Spent', 'Remaining'],
-      datasets: [{ data: [Math.min(budgetUsed, 100), Math.max(0, 100 - budgetUsed)], backgroundColor: [pacingColor, 'var(--border)'], borderWidth: 0 }]
+      datasets: [{ data: [Math.min(budgetUsed, 100), Math.max(0, 100 - budgetUsed)], backgroundColor: [cssColor(pacingColor), cssColor('var(--border)')], borderWidth: 0 }]
     },
     options: { responsive: true, cutout: '70%', plugins: { legend: { display: false } } }
   });
-  document.getElementById('pacingLabel').innerHTML = '<span style="color:' + pacingColor + ';">' + pacingStatus + '</span> &mdash; ' + budgetUsed.toFixed(1) + '% used';
+  document.getElementById('pacingLabel').innerHTML = '<span style="color:' + pacingColor + ';">' + pacingStatus + '</span>: ' + budgetUsed.toFixed(1) + '% used';
 
   // Projection chart
   if (projChart) projChart.destroy();
@@ -118,7 +128,7 @@ function recalcPacing() {
     data: {
       labels: dayLabels,
       datasets: [
-        { label: 'Ideal Pace', data: idealLine, borderColor: 'var(--muted)', borderDash: [5,5], pointRadius: 0, fill: false, borderWidth: 1.5 },
+        { label: 'Ideal Pace', data: idealLine, borderColor: cssColor('var(--muted)'), borderDash: [5,5], pointRadius: 0, fill: false, borderWidth: 1.5 },
         { label: 'Actual Spend', data: actualLine, borderColor: '#0A66C2', pointRadius: 0, fill: false, borderWidth: 2 },
         { label: 'Projected', data: projLine, borderColor: '#F5A623', borderDash: [3,3], pointRadius: 0, fill: false, borderWidth: 2 }
       ]

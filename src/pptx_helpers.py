@@ -110,20 +110,35 @@ def add_orange_accent(slide, left, top, width=Emu(2400000)):
     return accent
 
 
+def heading_fit(text):
+    """Pick a font size (and cut the text if needed) so a heading stays on
+    one line and clear of the logo. Returns (text, point size)."""
+    text = str(text)
+    for limit, size in ((34, 28), (40, 24), (48, 20), (56, 17)):
+        if len(text) <= limit:
+            return text, size
+    return text[:53].rstrip() + '...', 17
+
+
 def add_heading(slide, text, left=Emu(274320), top=Emu(137160),
-                width=Emu(8229600), height=Emu(548640)):
-    """Add a consistent heading to a slide."""
-    # Truncate long titles to prevent overlap with logo
-    max_chars = 48
-    display_text = text if len(text) <= max_chars else text[:max_chars - 1] + '\u2026'
+                width=None, height=Emu(548640)):
+    """Add a consistent heading to a slide.
+
+    The box stops short of the logo, and long titles get a smaller font
+    instead of running underneath it.
+    """
+    if width is None:
+        width = LOGO_LEFT - left - Emu(120000)
+    display_text, size = heading_fit(text)
     txBox = slide.shapes.add_textbox(left, top, width, height)
     tf = txBox.text_frame
-    tf.word_wrap = True
+    tf.word_wrap = False
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
     p = tf.paragraphs[0]
     run = p.add_run()
     run.text = display_text
     run.font.name = FONT_NAME
-    run.font.size = Pt(28)
+    run.font.size = Pt(size)
     run.font.bold = True
     run.font.color.rgb = CLR_ACCENT_DARK
     return txBox

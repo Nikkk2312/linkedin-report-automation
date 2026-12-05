@@ -54,11 +54,11 @@
   .sidebar.collapsed .sidebar-toggle { transform: rotate(180deg); }
 
   /* Main content */
-  .main { margin-left: var(--sidebar-w); flex: 1; min-height: 100vh; transition: margin-left 0.25s ease; }
+  .main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; min-height: 100vh; transition: margin-left 0.25s ease; }
   .sidebar.collapsed ~ .main { margin-left: 56px; }
-  .topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 16px 32px; display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 50; box-shadow: var(--shadow); }
+  .topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 16px 32px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 50; box-shadow: var(--shadow); }
   .topbar h2 { font-size: 26px; color: var(--text); font-weight: 700; }
-  .topbar-right { display: flex; align-items: center; gap: 14px; }
+  .topbar-right { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; }
   .topbar .breadcrumb { font-size: 14px; color: var(--muted); margin-top: 2px; }
   .topbar .breadcrumb a { color: var(--muted); text-decoration: none; }
   .topbar .breadcrumb a:hover { color: var(--primary); }
@@ -352,6 +352,9 @@
         <a href="{{ url_for('generate') }}" class="{% if request.endpoint in ('generate', 'job_status_page') %}active{% endif %}">
           <span class="icon">&#9889;</span><span>Generate Report</span>
         </a>
+        <a href="{{ url_for('import_data') }}" class="{% if request.endpoint == 'import_data' %}active{% endif %}">
+          <span class="icon">+</span><span>Import Data</span>
+        </a>
         <a href="{{ url_for('trends_page') }}" class="{% if request.endpoint == 'trends_page' %}active{% endif %}">
           <span class="icon">&#128200;</span><span>Trends</span>
         </a>
@@ -422,7 +425,7 @@
     </nav>
 
     <div class="sidebar-footer">
-      <span>v2.1.0</span>
+      <span>v{{ app_version }}</span>
       <button class="btn-icon" onclick="toggleTheme()" title="Toggle dark mode" style="background:transparent;border:none;color:rgba(255,255,255,0.5);cursor:pointer;font-size:16px;">&#9790;</button>
     </div>
   </div>
@@ -460,6 +463,11 @@
       </div>
     </div>
     <div class="content">
+      {% if demo_mode %}
+      <div class="alert alert-info">
+        <span>Read-only demo with made-up sample data. Nothing here can be changed or sent. To use your own numbers, run the app on your own computer.</span>
+      </div>
+      {% endif %}
       {% with messages = get_flashed_messages(with_categories=true) %}
         {% for category, message in messages %}
           <div class="alert alert-{{ category }}" style="display:none;" data-flash-cat="{{ category }}" data-flash-msg="{{ message }}"></div>
@@ -521,7 +529,7 @@
   </div>
 
 <script>
-// ─── Toast Notifications ──────────────────────────────────────────
+// --- Toast Notifications ------------------------------------------
 function showToast(message, type) {
   type = type || 'info';
   var container = document.getElementById('toastContainer');
@@ -541,7 +549,7 @@ document.addEventListener('DOMContentLoaded', function() {
   });
 });
 
-// ─── Theme Toggle ──────────────────────────────────────────────────
+// --- Theme Toggle --------------------------------------------------
 function toggleTheme() {
   var html = document.documentElement;
   var current = html.getAttribute('data-theme');
@@ -555,7 +563,7 @@ function toggleTheme() {
   if (saved) document.documentElement.setAttribute('data-theme', saved);
 })();
 
-// ─── Collapsible Sidebar ───────────────────────────────────────────
+// --- Collapsible Sidebar -------------------------------------------
 function toggleSidebar() {
   var sb = document.getElementById('sidebar');
   sb.classList.toggle('collapsed');
@@ -567,7 +575,7 @@ function toggleSidebar() {
   }
 })();
 
-// ─── TV / Presentation Mode ───────────────────────────────────────
+// --- TV / Presentation Mode ---------------------------------------
 function enterTVMode() {
   document.body.classList.add('tv-mode');
   if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
@@ -581,17 +589,17 @@ document.addEventListener('fullscreenchange', function() {
   if (!document.fullscreenElement) document.body.classList.remove('tv-mode');
 });
 
-// ─── Back to Top ──────────────────────────────────────────────────
+// --- Back to Top --------------------------------------------------
 window.addEventListener('scroll', function() {
   var btn = document.getElementById('backToTop');
   btn.classList.toggle('visible', window.scrollY > 400);
 });
 
-// ─── Keyboard Shortcuts Modal ──────────────────────────────────────
+// --- Keyboard Shortcuts Modal --------------------------------------
 function showShortcuts() { document.getElementById('shortcutsModal').classList.add('active'); }
 function hideShortcuts() { document.getElementById('shortcutsModal').classList.remove('active'); }
 
-// ─── Confirm Dialog ────────────────────────────────────────────────
+// --- Confirm Dialog ------------------------------------------------
 var _confirmResolve = null;
 function showConfirm(title, message) {
   document.getElementById('confirmTitle').textContent = title;
@@ -604,7 +612,7 @@ function closeConfirm(result) {
   if (_confirmResolve) { _confirmResolve(result); _confirmResolve = null; }
 }
 
-// ─── Copy to Clipboard ─────────────────────────────────────────────
+// --- Copy to Clipboard ---------------------------------------------
 function copyToClipboard(text, label) {
   navigator.clipboard.writeText(text).then(function() {
     showToast((label || 'Link') + ' copied to clipboard!', 'success');
@@ -613,7 +621,7 @@ function copyToClipboard(text, label) {
   });
 }
 
-// ─── Sortable Tables ──────────────────────────────────────────────
+// --- Sortable Tables ----------------------------------------------
 document.addEventListener('click', function(e) {
   if (e.target.tagName === 'TH' && e.target.closest('.table')) {
     var th = e.target;
@@ -637,7 +645,7 @@ document.addEventListener('click', function(e) {
   }
 });
 
-// ─── Tab Switching ─────────────────────────────────────────────────
+// --- Tab Switching -------------------------------------------------
 document.addEventListener('click', function(e) {
   if (e.target.classList.contains('tab')) {
     var tabs = e.target.closest('.tabs') || e.target.parentElement;
@@ -651,7 +659,7 @@ document.addEventListener('click', function(e) {
   }
 });
 
-// ─── Command Palette ──────────────────────────────────────────────
+// --- Command Palette ----------------------------------------------
 var _cmdSelectedIdx = -1;
 function openCmdPalette() {
   document.getElementById('cmdPalette').classList.add('active');
@@ -717,7 +725,7 @@ document.addEventListener('DOMContentLoaded', function() {
   });
 });
 
-// ─── Notification Center ──────────────────────────────────────────
+// --- Notification Center ------------------------------------------
 function toggleNotifDropdown() {
   var dd = document.getElementById('notifDropdown');
   dd.classList.toggle('active');
@@ -781,7 +789,7 @@ async function clearNotifs() {
   } catch(e) {}
 })();
 
-// ─── Keyboard Shortcuts ───────────────────────────────────────────
+// --- Keyboard Shortcuts -------------------------------------------
 document.addEventListener('keydown', function(e) {
   // Ctrl+K always opens command palette
   if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
@@ -819,7 +827,7 @@ document.addEventListener('keydown', function(e) {
   if (e.key === 'F11') { e.preventDefault(); enterTVMode(); }
 });
 
-// ─── Campaign Health Score Calculator ─────────────────────────────
+// --- Campaign Health Score Calculator -----------------------------
 function calcHealthScore(campaign) {
   var ctr = campaign.ctr || 0;
   var cpc = campaign.cpc || 0;
@@ -836,6 +844,30 @@ function healthLabel(score) {
   if (score >= 25) return {cls: 'health-fair', text: 'Fair'};
   return {cls: 'health-poor', text: 'Poor'};
 }
+</script>
+<script>
+// Shrink a big number that is wider than its card, so it never spills out.
+function fitKpiValues() {
+  document.querySelectorAll('.kpi-value').forEach(function(el) {
+    if (el.dataset.baseFont === undefined) el.dataset.baseFont = el.style.fontSize;
+    el.style.fontSize = el.dataset.baseFont;
+    var size = parseFloat(getComputedStyle(el).fontSize);
+    while (el.scrollWidth > el.clientWidth + 1 && size > 16) {
+      size -= 2;
+      el.style.fontSize = size + 'px';
+    }
+  });
+}
+(function() {
+  var timer = null;
+  function later() { clearTimeout(timer); timer = setTimeout(fitKpiValues, 80); }
+  window.addEventListener('load', fitKpiValues);
+  window.addEventListener('resize', later);
+  var content = document.querySelector('.content');
+  if (content && window.MutationObserver) {
+    new MutationObserver(later).observe(content, {childList: true, subtree: true, characterData: true});
+  }
+})();
 </script>
 </body>
 </html>
