@@ -1,0 +1,9 @@
+Campaign,Type,Status,Geo,Month,Impressions,Clicks,Spend,Engagements,Likes,Comments,Shares,Follows,Leads,Conversions,Video Views
+Sample Product Launch (made-up),Website Visits,ACTIVE,India,2026-09,40000,320,1400.00,560,150,20,30,12,0,18,0
+Sample Product Launch (made-up),Website Visits,ACTIVE,India,2026-10,52000,442,1850.00,720,190,26,41,15,0,27,0
+Sample Product Launch (made-up),Website Visits,ACTIVE,India,2026-11,58000,522,2050.00,810,214,31,47,19,0,33,0
+Sample Whitepaper Leads (made-up),Lead Generation,ACTIVE,India,2026-09,18000,126,1100.00,210,44,6,9,3,14,0,0
+Sample Whitepaper Leads (made-up),Lead Generation,ACTIVE,India,2026-10,22000,176,1320.00,275,58,9,12,4,21,0,0
+Sample Whitepaper Leads (made-up),Lead Generation,ACTIVE,India,2026-11,24000,204,1440.00,310,66,11,14,5,26,0,0
+Sample Brand Video (made-up),Video Views,PAUSED,India,2026-09,90000,270,900.00,1500,310,18,40,22,0,0,21000
+Sample Brand Video (made-up),Video Views,PAUSED,India,2026-10,110000,352,1100.00,1900,395,24,52,29,0,0,26500
