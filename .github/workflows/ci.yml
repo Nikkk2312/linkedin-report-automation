@@ -19,8 +19,12 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.12"]
         include:
-          - os: ubuntu-latest
+          # The oldest Python the project supports. ubuntu-latest no longer ships 3.9.
+          - os: ubuntu-24.04
             python-version: "3.9"
+          # The newest Python.
+          - os: ubuntu-latest
+            python-version: "3.14"
     defaults:
       run:
         shell: bash
