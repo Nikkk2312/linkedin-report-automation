@@ -6,23 +6,39 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Syntax check all Python files
-        run: python -m py_compile run.py && python -m py_compile app.py && find src/ scripts/ -name '*.py' -exec python -m py_compile {} +
+        run: python -m compileall -q app.py run.py src scripts tests
 
       - name: Import test - core modules
         run: |
@@ -34,6 +50,8 @@ jobs:
           python -c "from src.report_generator import generate_report; print('report_generator OK')"
           python -c "from src.ollama_insights import generate_insights, check_ollama_available; print('ollama_insights OK')"
           python -c "from src.setup_wizard import main; print('setup_wizard OK')"
+          python -c "from src.metrics import normalize_report, aggregate; print('metrics OK')"
+          python -c "from src.csv_import import report_from_csv; print('csv_import OK')"
 
       - name: Import test - dashboard modules
         run: |
@@ -51,8 +69,17 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover tests/ -v
 
+      - name: Build the sample deck from the command line
+        run: python run.py --demo --output output/ci_sample.pptx
+
+      - name: Build a deck from the sample CSV
+        run: python run.py --input samples/sample_campaigns.csv --output output/ci_csv.pptx
+
+      - name: Start the app in demo mode and open the sample report
+        run: python scripts/smoke_check.py
+
       - name: Validate workflow.json
-        run: python -c "import json; json.load(open('workflow.json')); print('workflow.json is valid JSON')"
+        run: python -c "import json; json.load(open('workflow.json', encoding='utf-8')); print('workflow.json is valid JSON')"
 
       - name: Check version file
         run: |
