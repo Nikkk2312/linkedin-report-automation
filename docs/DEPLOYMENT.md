@@ -26,8 +26,13 @@ Open http://localhost:5000. The app listens on your own computer only (127.0.0.1
 | `FLASK_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` opens the app to your network |
 | `FLASK_DEBUG` | `false` | `true` turns on the Flask debugger. It only works when the app listens on 127.0.0.1 |
 | `DEMO_MODE` | `false` | `true` makes the app read-only |
+| `ALLOWED_HOSTS` | _(empty)_ | Extra addresses the app is opened under, comma separated. Changes are refused from any other address |
 
 The app has no login. Anyone who can reach it can read the reports and change the settings, so do not open it to a network you do not trust.
+
+Changes (POST, PUT, PATCH, DELETE) are accepted only from pages the app serves itself. The browser's `Origin` header must name a trusted address and the request must carry the CSRF token of the session. Trusted addresses are `localhost`, `127.0.0.1` and `[::1]` on the app port, plus `ALLOWED_HOSTS`. On Render and in GitHub Codespaces the public address is read from the platform's own environment variables. The `Host` and `X-Forwarded-Host` request headers are never used for this.
+
+If you put the app behind a reverse proxy or open it from another computer, set for example `ALLOWED_HOSTS=reports.example.org` or `ALLOWED_HOSTS=192.168.1.20:5000`.
 
 ## Public read-only demo
 

@@ -192,6 +192,14 @@ This starts the app on a spare port in demo mode, opens the sample report, downl
 It is how the public demo runs, and it is on by default when the app runs on Render.
 The Flask debugger is off unless you set `FLASK_DEBUG=true` on your own computer, and it is never on in demo mode, on a hosted server or in the Docker image.
 
+### Safety checks
+
+- **Changes come from the app's own pages only.** Every write (POST, PUT, PATCH, DELETE) must carry an `Origin` that names the app and the CSRF token of the browser session. The pages do this for you. A page on another site cannot change settings, delete reports or start an AI run.
+- **Trusted addresses are fixed.** `localhost` and `127.0.0.1` on the app port, plus anything you list in `ALLOWED_HOSTS`. Request headers are never trusted for this.
+- **A GET never calls an AI model.** Only the button on the Insights page (a POST) does, at most once per report per minute.
+- **Creative images are fetched from LinkedIn media hosts only**, over https, with no redirects. Local images are read from `samples/creatives` only.
+- **Scripts**: reading needs nothing extra. For a write, get a token from `/api/csrf-token`, keep the cookie, and send the token in `X-CSRF-Token` with an `Origin` header. The **API Docs** page in the app shows a full `curl` example.
+
 ## How it works
 
 ```mermaid
@@ -305,6 +313,9 @@ Everything is set through environment variables. Copy `.env.example` to `.env`, 
 | `FLASK_DEBUG` | `true` turns on the Flask debugger, local runs only | No |
 | `FLASK_PORT` | Port for the dashboard, default 5000 | No |
 | `FLASK_SECRET_KEY` | Session key. A random one is made when empty | No |
+| `ALLOWED_HOSTS` | Extra addresses the app is opened under, comma separated, for example `192.168.1.20:5000`. localhost is always trusted | No |
+| `REPORT_IMAGE_HOSTS` | Extra exact host names creative images may be fetched from. LinkedIn media hosts are built in | No |
+| `REPORT_FETCH_IMAGES` | `false` stops the deck from fetching creative images | No |
 | `AI_PROVIDER` | `ollama`, `anthropic`, `openai` or `none` | No |
 | `AI_INSIGHTS_ENABLED` | `false` turns AI insights off | No |
 | `OLLAMA_ENABLED` | Use Ollama for AI insights | No |
@@ -362,6 +373,7 @@ Three deck colour themes. Set `THEME` in `.env`:
 
 - **Render**: `render.yaml` starts the app as a read-only demo with no secrets. Use the [deploy link](https://render.com/deploy?repo=https://github.com/Nikkk2312/linkedin-report-automation), or create a web app there with build command `pip install -r requirements.txt` and start command `python app.py`.
 - **Docker**: copy `.env.example` to `.env`, then run `docker compose up --build`. The dashboard is on port 5000 and n8n on port 5678.
+- **Another address**: if you open the app as anything other than `localhost` or `127.0.0.1` (another computer on your network, your own domain), add that address to `ALLOWED_HOSTS`. Without it the pages open but changes are refused.
 - **Other hosts**: the included `Procfile` (`web: python app.py`) works on hosts that read one.
 - **Codespaces**: [open the repository in a codespace](https://codespaces.new/Nikkk2312/linkedin-report-automation). The dashboard starts by itself on port 5000.
 
@@ -373,7 +385,7 @@ The app has no login. Keep `DEMO_MODE=true` on any address other people can reac
 python -m unittest discover tests
 ```
 
-188 tests. They cover the number maths against hand-worked figures, the sample report on every page, CSV import, empty and broken data, demo mode, the no-credentials paths for AI, email, LinkedIn and PDF, alerts and schedules, and the deck. No test needs the network.
+224 tests. They cover the number maths against hand-worked figures, the sample report on every page, CSV import, empty and broken data, demo mode, the no-credentials paths for AI, email, LinkedIn and PDF, alerts and schedules, the deck, and the safety checks (writes from other sites, the insights API, image loading). No test needs the network.
 GitHub Actions runs them on Linux, Windows and macOS, builds a deck from the sample and from the CSV, and runs `scripts/smoke_check.py`.
 
 ## Honest limits

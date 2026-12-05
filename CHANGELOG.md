@@ -18,6 +18,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `python scripts/smoke_check.py`: starts the app in demo mode, opens the sample report and downloads the deck
 - CI now runs on Linux, Windows and macOS, builds a deck from the sample and from the CSV, and runs the smoke check
 
+### Security
+- Writes are accepted only from the app's own pages: the `Origin` (or, without one, the `Referer`) must be a trusted address, and every write carries a per-session CSRF token. A missing or `null` Origin counts as another site. Trusted addresses come from settings (`ALLOWED_HOSTS`), never from request headers
+- `GET /api/insights/<report>` only returns stored insights and never calls an AI model. A custom prompt and the force flag are accepted on POST only, AI runs are limited to one per report per minute, and downloads never call a model
+- Rebuilding a deck and the LinkedIn connection checks are POST only
+- Creative images for the slides are fetched only from LinkedIn media hosts, over https, without redirects, with a size limit and an image type check, and never from a private or local address. Local images are read only from `samples/creatives`
+
 ### Fixed
 - The sample report page and the budget page returned a server error on the bundled sample
 - The Flask debugger was on by default and the app listened on every network address. The debugger is now off unless `FLASK_DEBUG=true` is set on a local run, and is never on in demo mode, on a hosted server or when the app listens on a network address
